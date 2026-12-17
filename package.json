@@ -9,6 +9,7 @@
   "scripts": {
     "typecheck": "pnpm -r typecheck",
     "build": "pnpm -r build",
-    "test": "pnpm -r test"
+    "test": "pnpm -r test",
+    "playground": "pnpm --filter @webmcp-dev/react build && pnpm --filter @webmcp-dev/vite-playground dev"
   }
 }
