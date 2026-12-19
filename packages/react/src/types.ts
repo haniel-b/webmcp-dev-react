@@ -165,6 +165,19 @@ export interface RegistrationChangeEvent {
   activeTools: readonly string[];
 }
 
+export interface WebMCPConfig {
+  onBeforeExecute?: (
+    event: BeforeExecuteEvent
+  ) => BeforeExecuteDecision | Promise<BeforeExecuteDecision>;
+  onAfterExecute?: (event: AfterExecuteEvent) => void | Promise<void>;
+  onToolError?: (event: ToolErrorEvent) => void | Promise<void>;
+  onRegistrationChange?: (
+    event: RegistrationChangeEvent
+  ) => void | Promise<void>;
+}
+
+export type WebMCPConfigDispose = () => void;
+
 export interface WebMCPProviderProps {
   children: ReactNode;
   allowLegacyNavigatorFallback?: boolean;

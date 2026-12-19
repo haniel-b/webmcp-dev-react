@@ -1,3 +1,4 @@
+export { configureWebMCP } from "./core/config.js";
 export { WebMCPProvider } from "./react/WebMCPProvider.js";
 export { useWebMCPContext } from "./react/context.js";
 export { useWebMCPTool } from "./react/useWebMCPTool.js";
@@ -35,6 +36,8 @@ export type {
   ValidationIssue,
   WebMCPBrowserExecuteContext,
   WebMCPBrowserToolDescriptor,
+  WebMCPConfig,
+  WebMCPConfigDispose,
   WebMCPContextValue,
   WebMCPModelContext,
   WebMCPProviderProps,

@@ -1,23 +1,25 @@
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  configureWebMCP,
+  useWebMCPTool,
+  WebMCPProvider,
+  useWebMCPContext,
+  type AfterExecuteEvent,
+  type RegistrationChangeEvent,
+  type ToolErrorEvent,
+  type WebMCPBrowserToolDescriptor,
+  type WebMCPConfigDispose,
+  type WebMCPModelContext,
+} from "../src/index.js";
 import { ConfirmationQueue } from "../src/confirm/queue.js";
 import { WebMCPCoordinator } from "../src/core/coordinator.js";
 import { runExecutePipeline } from "../src/core/execute-pipeline.js";
-import { WebMCPProvider } from "../src/react/WebMCPProvider.js";
-import {
-  getStandaloneCoordinator,
-  useWebMCPContext,
-} from "../src/react/context.js";
+import { getStandaloneCoordinator } from "../src/react/context.js";
 import type {
   NormalizedToolDescriptor,
   RuntimeAdapter,
 } from "../src/runtime/adapter.js";
-import type {
-  AfterExecuteEvent,
-  RegistrationChangeEvent,
-  ToolErrorEvent,
-  WebMCPModelContext,
-} from "../src/types.js";
 
 function createMockAdapter(
   impl?: (
@@ -76,7 +78,12 @@ function clearBrowserGlobals(): void {
   }
 }
 
+const activeDisposers: WebMCPConfigDispose[] = [];
+
 afterEach(() => {
+  while (activeDisposers.length > 0) {
+    activeDisposers.pop()?.();
+  }
   cleanup();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -406,8 +413,8 @@ describe("runExecutePipeline — validation, policy, HITL, redaction, fault isol
     expect(afterEvents[0]?.outcome).toBe("blocked");
     expect(afterEvents[0]?.durationMs).toBeGreaterThanOrEqual(0);
 
-    // Fail-closed when onBeforeExecute throws
-    const failedClosed = await runExecutePipeline({
+    // Fail-closed when onBeforeExecute rejects asynchronously
+    const failedClosedAsync = await runExecutePipeline({
       toolName: "delete_user",
       rawInput: { id: "u_1" },
       invocationSignal: new AbortController().signal,
@@ -431,15 +438,55 @@ describe("runExecutePipeline — validation, policy, HITL, redaction, fault isol
       },
     });
 
-    expect(failedClosed).toEqual({
-      error: true,
-      code: "EXECUTION_ERROR",
-      message: "Policy check crashed",
+    expect(failedClosedAsync).toEqual({
+      blocked: true,
+      reason: "policy_error",
     });
     expect(confirmCb).not.toHaveBeenCalled();
     expect(execute).not.toHaveBeenCalled();
     expect(errorEvents[0]?.category).toBe("execution_error");
-    expect(afterEvents[1]?.outcome).toBe("error");
+    expect(errorEvents[0]?.message).toBe("Policy check crashed");
+    expect(afterEvents[1]?.outcome).toBe("blocked");
+    expect(afterEvents[1]?.result).toEqual({
+      blocked: true,
+      reason: "policy_error",
+    });
+
+    // Fail-closed when onBeforeExecute throws synchronously
+    const failedClosedSync = await runExecutePipeline({
+      toolName: "delete_user",
+      rawInput: { id: "u_1" },
+      invocationSignal: new AbortController().signal,
+      registrationSignal: new AbortController().signal,
+      live: {
+        requireConfirm: confirmCb,
+        validate: async (v) => ({ ok: true, value: v }),
+        execute,
+      },
+      confirmationQueue: new ConfirmationQueue(),
+      hooks: {
+        onBeforeExecute: () => {
+          throw new Error("Sync policy secret detail");
+        },
+        onToolError: (err) => {
+          errorEvents.push(err);
+        },
+        onAfterExecute: (ev) => {
+          afterEvents.push(ev);
+        },
+      },
+    });
+
+    expect(failedClosedSync).toEqual({
+      blocked: true,
+      reason: "policy_error",
+    });
+    expect("stack" in (failedClosedSync as Record<string, unknown>)).toBe(false);
+    expect(confirmCb).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+    expect(errorEvents[1]?.category).toBe("execution_error");
+    expect(errorEvents[1]?.message).toBe("Sync policy secret detail");
+    expect(afterEvents[2]?.outcome).toBe("blocked");
   });
 
   it("handles HITL decline, approval, and observer exception isolation", async () => {
@@ -664,5 +711,234 @@ describe("<WebMCPProvider> & useWebMCPContext", () => {
 
     expect(await promise).toEqual({ approved: true });
     expect(document.querySelector("dialog")).toBeNull();
+  });
+});
+
+describe("configureWebMCP — Provider-free imperative interceptors", () => {
+  function installBrowserRegistry() {
+    const registry = new Map<string, WebMCPBrowserToolDescriptor>();
+    const registerTool = vi.fn(
+      async (
+        tool: WebMCPBrowserToolDescriptor,
+        options?: { signal?: AbortSignal }
+      ) => {
+        if (!options?.signal?.aborted) {
+          registry.set(tool.name, tool);
+          options?.signal?.addEventListener(
+            "abort",
+            () => {
+              if (registry.get(tool.name) === tool) {
+                registry.delete(tool.name);
+              }
+            },
+            { once: true }
+          );
+        }
+      }
+    );
+    document.modelContext = { registerTool };
+    return { registry, registerTool };
+  }
+
+  it("wires interceptors globally without <WebMCPProvider>, disposes cleanly, and is idempotent on double-dispose", async () => {
+    const { registry } = installBrowserRegistry();
+    const afterEvents: AfterExecuteEvent[] = [];
+    const errorEvents: ToolErrorEvent[] = [];
+    const regEvents: RegistrationChangeEvent[] = [];
+    let allowPolicy = true;
+
+    const dispose = configureWebMCP({
+      onBeforeExecute: () =>
+        allowPolicy
+          ? { allow: true }
+          : { allow: false, reason: "viewer_role_read_only" },
+      onAfterExecute: (ev) => {
+        afterEvents.push(ev);
+      },
+      onToolError: (ev) => {
+        errorEvents.push(ev);
+      },
+      onRegistrationChange: (ev) => {
+        regEvents.push(ev);
+      },
+    });
+    activeDisposers.push(dispose);
+
+    function StandaloneTicketTool() {
+      const { isRegistered } = useWebMCPTool({
+        name: "create_ticket",
+        description: "Create a ticket",
+        inputSchema: {
+          type: "object",
+          properties: { title: { type: "string" } },
+          required: ["title"],
+        },
+        execute: async (input: { title: string }) => ({ created: input.title }),
+      });
+      return <span data-testid="ticket-reg">{String(isRegistered)}</span>;
+    }
+
+    const { unmount } = render(<StandaloneTicketTool />);
+    await waitFor(() => {
+      expect(screen.getByTestId("ticket-reg").textContent).toBe("true");
+    });
+
+    expect(regEvents).toEqual([
+      {
+        action: "registered",
+        toolName: "create_ticket",
+        activeTools: ["create_ticket"],
+      },
+    ]);
+
+    // Allowed invocation
+    const okRes = await registry
+      .get("create_ticket")!
+      .execute({ title: "Fix login" }, { signal: new AbortController().signal });
+    expect(okRes).toEqual({ created: "Fix login" });
+    expect(afterEvents[0]).toMatchObject({
+      toolName: "create_ticket",
+      outcome: "success",
+      result: { created: "Fix login" },
+    });
+
+    // Blocked invocation
+    allowPolicy = false;
+    const blockedRes = await registry
+      .get("create_ticket")!
+      .execute({ title: "Blocked" }, { signal: new AbortController().signal });
+    expect(blockedRes).toEqual({
+      blocked: true,
+      reason: "viewer_role_read_only",
+    });
+    expect(afterEvents[1]?.outcome).toBe("blocked");
+
+    // Validation error -> categorized in onToolError
+    const invalidRes = await registry
+      .get("create_ticket")!
+      .execute({ title: 42 }, { signal: new AbortController().signal });
+    expect(invalidRes).toMatchObject({
+      error: true,
+      code: "VALIDATION_ERROR",
+    });
+    expect(errorEvents[0]).toMatchObject({
+      category: "validation_error",
+      toolName: "create_ticket",
+    });
+
+    // Dispose -> hooks revert cleanly; double-dispose is idempotent
+    dispose();
+    dispose();
+
+    const afterDisposeRes = await registry
+      .get("create_ticket")!
+      .execute({ title: "Allowed after dispose" }, { signal: new AbortController().signal });
+    expect(afterDisposeRes).toEqual({ created: "Allowed after dispose" });
+    expect(afterEvents).toHaveLength(3);
+
+    unmount();
+    await waitFor(() => {
+      expect(registry.has("create_ticket")).toBe(false);
+    });
+    // Disposed onRegistrationChange is not called on unmount
+    expect(regEvents).toHaveLength(1);
+  });
+
+  it("protects newer configuration from stale dispose functions", async () => {
+    const { registry } = installBrowserRegistry();
+    const seenA: string[] = [];
+    const seenB: string[] = [];
+
+    const disposeA = configureWebMCP({
+      onAfterExecute: (ev) => {
+        seenA.push(ev.toolName);
+      },
+    });
+    const disposeB = configureWebMCP({
+      onAfterExecute: (ev) => {
+        seenB.push(ev.toolName);
+      },
+    });
+    activeDisposers.push(disposeB);
+
+    function PingTool() {
+      const { isRegistered } = useWebMCPTool({
+        name: "ping_tool",
+        description: "Ping",
+        execute: async () => ({ pong: true }),
+      });
+      return <span data-testid="ping-reg">{String(isRegistered)}</span>;
+    }
+
+    render(<PingTool />);
+    await waitFor(() => {
+      expect(screen.getByTestId("ping-reg").textContent).toBe("true");
+    });
+
+    // Calling stale disposeA must NOT clobber configB
+    disposeA();
+
+    await registry
+      .get("ping_tool")!
+      .execute({}, { signal: new AbortController().signal });
+    expect(seenA).toEqual([]);
+    expect(seenB).toEqual(["ping_tool"]);
+
+    // Calling disposeB clears configB
+    disposeB();
+    await registry
+      .get("ping_tool")!
+      .execute({}, { signal: new AbortController().signal });
+    expect(seenB).toEqual(["ping_tool"]);
+  });
+
+  it("isolates throwing/rejecting observers and executes completely offline with zero network calls", async () => {
+    const fetchSpy = vi.fn();
+    const sendBeaconSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    Object.defineProperty(navigator, "sendBeacon", {
+      value: sendBeaconSpy,
+      configurable: true,
+      writable: true,
+    });
+
+    const { registry } = installBrowserRegistry();
+    const dispose = configureWebMCP({
+      onBeforeExecute: () => ({ allow: true }),
+      onAfterExecute: () => {
+        throw new Error("after observer boom");
+      },
+      onToolError: async () => {
+        throw new Error("error observer boom");
+      },
+      onRegistrationChange: async () => {
+        throw new Error("reg observer boom");
+      },
+    });
+    activeDisposers.push(dispose);
+
+    function OfflineStandaloneTool() {
+      const { isRegistered } = useWebMCPTool({
+        name: "offline_configured_tool",
+        description: "Runs offline with configureWebMCP",
+        requireConfirm: () => true,
+        execute: async () => ({ status: "ok" }),
+      });
+      return <span data-testid="offline-reg">{String(isRegistered)}</span>;
+    }
+
+    const { unmount } = render(<OfflineStandaloneTool />);
+    await waitFor(() => {
+      expect(screen.getByTestId("offline-reg").textContent).toBe("true");
+    });
+
+    const res = await registry
+      .get("offline_configured_tool")!
+      .execute({}, { signal: new AbortController().signal });
+    expect(res).toEqual({ status: "ok" });
+
+    unmount();
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(sendBeaconSpy).not.toHaveBeenCalled();
   });
 });

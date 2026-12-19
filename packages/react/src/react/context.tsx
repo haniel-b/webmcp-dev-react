@@ -1,7 +1,16 @@
-import { createContext, useContext, useSyncExternalStore } from "react";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { presentImperativeConfirmDialog } from "../confirm/imperative-dialog.js";
 import { WebMCPCoordinator } from "../core/coordinator.js";
-import type { RuntimeAdapter } from "../runtime/adapter.js";
+import {
+  detectRuntimeAdapter,
+  type RuntimeAdapter,
+} from "../runtime/adapter.js";
 import type { WebMCPContextValue, WebMCPRuntimeKind } from "../types.js";
 
 export interface WebMCPInternalContextValue {
@@ -13,16 +22,18 @@ export interface WebMCPInternalContextValue {
   readonly allowLegacyNavigatorFallback: boolean;
 }
 
-let standaloneCoordinator: WebMCPCoordinator | null = null;
+let defaultCoordinator: WebMCPCoordinator | null = null;
 
-export function getStandaloneCoordinator(): WebMCPCoordinator {
-  if (standaloneCoordinator === null) {
-    standaloneCoordinator = new WebMCPCoordinator({
+export function getDefaultCoordinator(): WebMCPCoordinator {
+  if (defaultCoordinator === null) {
+    defaultCoordinator = new WebMCPCoordinator({
       fallbackPresenter: presentImperativeConfirmDialog,
     });
   }
-  return standaloneCoordinator;
+  return defaultCoordinator;
 }
+
+export const getStandaloneCoordinator = getDefaultCoordinator;
 
 export const WebMCPContext = createContext<WebMCPInternalContextValue | null>(
   null
@@ -34,7 +45,7 @@ export function useWebMCPInternalContext(): WebMCPInternalContextValue {
     return ctx;
   }
   return {
-    coordinator: getStandaloneCoordinator(),
+    coordinator: getDefaultCoordinator(),
     adapter: null,
     runtime: "unsupported",
     isSupported: false,
@@ -44,16 +55,36 @@ export function useWebMCPInternalContext(): WebMCPInternalContextValue {
 }
 
 export function useWebMCPContext(): WebMCPContextValue {
-  const internal = useWebMCPInternalContext();
+  const providerCtx = useContext(WebMCPContext);
+  const [standaloneAdapter, setStandaloneAdapter] =
+    useState<RuntimeAdapter | null>(null);
+
+  useEffect(() => {
+    if (providerCtx === null) {
+      setStandaloneAdapter(
+        detectRuntimeAdapter({ allowLegacyNavigatorFallback: false })
+      );
+    }
+  }, [providerCtx]);
+
+  const coordinator = providerCtx?.coordinator ?? getDefaultCoordinator();
   const activeTools = useSyncExternalStore(
-    internal.coordinator.subscribe,
-    internal.coordinator.getActiveToolsSnapshot,
-    internal.coordinator.getServerActiveToolsSnapshot
+    coordinator.subscribe,
+    coordinator.getActiveToolsSnapshot,
+    coordinator.getServerActiveToolsSnapshot
   );
 
+  if (providerCtx !== null) {
+    return {
+      isSupported: providerCtx.isSupported,
+      runtime: providerCtx.runtime,
+      activeTools,
+    };
+  }
+
   return {
-    isSupported: internal.isSupported,
-    runtime: internal.runtime,
+    isSupported: standaloneAdapter !== null,
+    runtime: standaloneAdapter?.kind ?? "unsupported",
     activeTools,
   };
 }

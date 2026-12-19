@@ -171,14 +171,23 @@ export async function runExecutePipeline(
           signal,
         });
       } catch (err) {
-        const payload = createExecutionErrorPayload(err);
+        const message =
+          err instanceof Error
+            ? err.message
+            : typeof err === "string"
+              ? err
+              : String(err);
+        const payload: PolicyBlockedPayload = {
+          blocked: true,
+          reason: "policy_error",
+        };
         safeInvokeObserver(hooks.onToolError, {
           category: "execution_error",
           toolName,
-          message: payload.message,
+          message,
           error: err,
         });
-        emitAfter("error", payload);
+        emitAfter("blocked", payload);
         return payload;
       }
 
