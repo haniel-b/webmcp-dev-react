@@ -28,6 +28,7 @@ export interface RuntimeAdapter {
     descriptor: NormalizedToolDescriptor,
     signal: AbortSignal
   ) => Promise<void>;
+  waitForToolsUntil: (promise: Promise<void>) => void;
 }
 
 export interface DetectRuntimeAdapterOptions {
@@ -40,6 +41,42 @@ export interface CombinedAbortSignal {
 }
 
 const noop = (): void => {};
+
+function isAdapterProductionEnv(): boolean {
+  const proc = (globalThis as { process?: { env?: { NODE_ENV?: string } } })
+    .process;
+  return proc?.env?.NODE_ENV === "production";
+}
+
+function warnWaitForToolsUntilError(err: unknown): void {
+  if (!isAdapterProductionEnv()) {
+    console.warn("[@webmcp-dev/react] waitForToolsUntil failed:", err);
+  }
+}
+
+function invokeWaitForToolsUntil(
+  target: {
+    waitForToolsUntil?: (promise: Promise<unknown>) => Promise<unknown> | void;
+  },
+  promise: Promise<void>
+): void {
+  if (typeof target.waitForToolsUntil !== "function") {
+    return;
+  }
+
+  try {
+    const result = target.waitForToolsUntil(promise);
+    if (
+      result !== null &&
+      result !== undefined &&
+      typeof (result as PromiseLike<unknown>).then === "function"
+    ) {
+      Promise.resolve(result).catch(warnWaitForToolsUntilError);
+    }
+  } catch (err) {
+    warnWaitForToolsUntilError(err);
+  }
+}
 
 export function combineAbortSignals(
   ...signals: ReadonlyArray<AbortSignal | undefined>
@@ -171,6 +208,9 @@ export function detectRuntimeAdapter(
           { signal }
         );
       },
+      waitForToolsUntil(promise) {
+        invokeWaitForToolsUntil(target, promise);
+      },
     };
   }
 
@@ -186,6 +226,9 @@ export function detectRuntimeAdapter(
           buildToolManagerPayload(descriptor, signal),
           { signal }
         );
+      },
+      waitForToolsUntil(promise) {
+        invokeWaitForToolsUntil(target, promise);
       },
     };
   }
@@ -203,6 +246,9 @@ export function detectRuntimeAdapter(
           buildModelContextPayload(descriptor, signal),
           { signal }
         );
+      },
+      waitForToolsUntil(promise) {
+        invokeWaitForToolsUntil(target, promise);
       },
     };
   }

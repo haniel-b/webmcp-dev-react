@@ -27,6 +27,7 @@ export function useWebMCPTool<
     outputSchema,
     annotations,
     enabled = true,
+    pending = false,
     requireConfirm,
     execute,
   } = options;
@@ -111,6 +112,10 @@ export function useWebMCPTool<
   });
 
   const lastReportedSchemaErrorRef = useRef<string | null>(null);
+  const pendingRef = useRef<{
+    adapter: RuntimeAdapter;
+    resolve: () => void;
+  } | null>(null);
 
   useEffect(() => {
     committedRef.current = {
@@ -177,6 +182,43 @@ export function useWebMCPTool<
       coordinator.release(currentDescriptor.name, ownerId);
     };
   }, [coordinator, adapter, enabled, name, metadataKey, schemaError]);
+
+  useEffect(() => {
+    if (pending && adapter !== null) {
+      const current = pendingRef.current;
+      if (current !== null && current.adapter === adapter) {
+        return;
+      }
+
+      let resolvePending!: () => void;
+      const pendingPromise = new Promise<void>((resolve) => {
+        resolvePending = resolve;
+      });
+      pendingRef.current = { adapter, resolve: resolvePending };
+      adapter.waitForToolsUntil(pendingPromise);
+
+      if (current !== null) {
+        current.resolve();
+      }
+      return;
+    }
+
+    if (pendingRef.current !== null) {
+      const prev = pendingRef.current;
+      pendingRef.current = null;
+      prev.resolve();
+    }
+  }, [adapter, pending]);
+
+  useEffect(() => {
+    return () => {
+      if (pendingRef.current !== null) {
+        const prev = pendingRef.current;
+        pendingRef.current = null;
+        prev.resolve();
+      }
+    };
+  }, []);
 
   return {
     isRegistered: status.isRegistered,

@@ -57,6 +57,7 @@ function createMockAdapter(
     adapter: {
       kind: "document-model-context",
       registerTool: registerSpy,
+      waitForToolsUntil: vi.fn(),
     },
     registered,
     registerSpy,

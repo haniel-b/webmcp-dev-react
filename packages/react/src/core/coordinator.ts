@@ -56,6 +56,7 @@ interface ActiveToolSlot {
   readonly ownerId: symbol;
   readonly name: string;
   readonly controller: AbortController;
+  readonly resolveReady: () => void;
   live: LiveToolHandler;
   registeredNotified: boolean;
 }
@@ -140,22 +141,29 @@ export class WebMCPCoordinator {
     }
 
     const controller = new AbortController();
+    let resolveReady!: () => void;
+    const readyPromise = new Promise<void>((resolve) => {
+      resolveReady = resolve;
+    });
+
     const slot: ActiveToolSlot = {
       ownerId,
       name,
       controller,
+      resolveReady,
       live,
       registeredNotified: false,
     };
 
     this.slots.set(name, slot);
+    adapter.waitForToolsUntil(readyPromise);
 
     this.enqueue(name, async () => {
-      if (controller.signal.aborted || this.slots.get(name) !== slot) {
-        return;
-      }
-
       try {
+        if (controller.signal.aborted || this.slots.get(name) !== slot) {
+          return;
+        }
+
         await adapter.registerTool(
           {
             name: descriptor.name,
@@ -211,6 +219,8 @@ export class WebMCPCoordinator {
         };
         safeInvokeObserver(this.hooks.onToolError, errorEvent);
         onStatusChange?.({ isRegistered: false, error: errorEvent });
+      } finally {
+        resolveReady();
       }
     });
 
@@ -225,6 +235,7 @@ export class WebMCPCoordinator {
 
     this.slots.delete(name);
     slot.controller.abort();
+    slot.resolveReady();
 
     this.enqueue(name, async () => {
       if (slot.registeredNotified) {
@@ -251,15 +262,25 @@ export class WebMCPCoordinator {
   }
 
   private enqueue(name: string, task: () => Promise<void>): void {
-    const previous = this.queues.get(name) ?? Promise.resolve();
-    const next = previous
-      .catch(() => {
-        // Never allow a prior rejection to break queue serialization
-      })
-      .then(task)
-      .catch(() => {
-        // All errors are handled inside task; guarantee zero unhandled rejections
-      });
+    const previous = this.queues.get(name);
+    let taskPromise: Promise<void>;
+    if (previous === undefined) {
+      try {
+        taskPromise = task();
+      } catch {
+        taskPromise = Promise.resolve();
+      }
+    } else {
+      taskPromise = previous
+        .catch(() => {
+          // Never allow a prior rejection to break queue serialization
+        })
+        .then(task);
+    }
+
+    const next = taskPromise.catch(() => {
+      // All errors are handled inside task; guarantee zero unhandled rejections
+    });
 
     this.queues.set(name, next);
     void next.finally(() => {

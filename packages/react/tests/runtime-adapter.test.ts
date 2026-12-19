@@ -398,3 +398,158 @@ describe("combineAbortSignals", () => {
     }
   });
 });
+
+function getNodeEnvHolder(): { NODE_ENV?: string } {
+  const proc = (globalThis as { process?: { env?: { NODE_ENV?: string } } })
+    .process;
+  if (!proc?.env) {
+    throw new Error("Expected process.env in Vitest runtime");
+  }
+  return proc.env;
+}
+
+describe("RuntimeAdapter.waitForToolsUntil", () => {
+  it("is a silent no-op when waitForToolsUntil is absent in dev and production", () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const env = getNodeEnvHolder();
+    const originalNodeEnv = env.NODE_ENV;
+
+    try {
+      document.modelContext = { registerTool: vi.fn(async () => undefined) };
+      const adapter = detectRuntimeAdapter()!;
+
+      env.NODE_ENV = "development";
+      expect(() => adapter.waitForToolsUntil(Promise.resolve())).not.toThrow();
+
+      env.NODE_ENV = "production";
+      expect(() => adapter.waitForToolsUntil(Promise.resolve())).not.toThrow();
+
+      expect(warnSpy).not.toHaveBeenCalled();
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      env.NODE_ENV = originalNodeEnv;
+    }
+  });
+
+  it("invokes waitForToolsUntil bound to the host target across all runtime kinds", () => {
+    const seenDoc: Array<{ ctx: unknown; promise: Promise<unknown> }> = [];
+    const docTarget: WebMCPModelContext = {
+      registerTool: vi.fn(async () => undefined),
+      waitForToolsUntil(this: unknown, promise: Promise<unknown>) {
+        if (this !== docTarget) {
+          throw new TypeError("Illegal invocation");
+        }
+        seenDoc.push({ ctx: this, promise });
+      },
+    };
+    document.modelContext = docTarget;
+
+    const p1 = Promise.resolve();
+    const docAdapter = detectRuntimeAdapter()!;
+    docAdapter.waitForToolsUntil(p1);
+    expect(seenDoc).toEqual([{ ctx: docTarget, promise: p1 }]);
+
+    delete document.modelContext;
+
+    const seenWin: Array<{ ctx: unknown; promise: Promise<unknown> }> = [];
+    const winTarget: WebMCPToolManager = {
+      registerTool: vi.fn(async () => undefined),
+      waitForToolsUntil(this: unknown, promise: Promise<unknown>) {
+        if (this !== winTarget) {
+          throw new TypeError("Illegal invocation");
+        }
+        seenWin.push({ ctx: this, promise });
+      },
+    };
+    window.toolManager = winTarget;
+
+    const p2 = Promise.resolve();
+    const winAdapter = detectRuntimeAdapter()!;
+    winAdapter.waitForToolsUntil(p2);
+    expect(seenWin).toEqual([{ ctx: winTarget, promise: p2 }]);
+
+    delete window.toolManager;
+
+    const seenNav: Array<{ ctx: unknown; promise: Promise<unknown> }> = [];
+    const navTarget: WebMCPModelContext = {
+      registerTool: vi.fn(async () => undefined),
+      waitForToolsUntil(this: unknown, promise: Promise<unknown>) {
+        if (this !== navTarget) {
+          throw new TypeError("Illegal invocation");
+        }
+        seenNav.push({ ctx: this, promise });
+      },
+    };
+    Object.defineProperty(navigator, "modelContext", {
+      value: navTarget,
+      configurable: true,
+      writable: true,
+    });
+
+    const p3 = Promise.resolve();
+    const navAdapter = detectRuntimeAdapter({
+      allowLegacyNavigatorFallback: true,
+    })!;
+    navAdapter.waitForToolsUntil(p3);
+    expect(seenNav).toEqual([{ ctx: navTarget, promise: p3 }]);
+  });
+
+  it("emits dev-only console.warn on synchronous throw and stays silent in production", () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const env = getNodeEnvHolder();
+    const originalNodeEnv = env.NODE_ENV;
+
+    try {
+      document.modelContext = {
+        registerTool: vi.fn(async () => undefined),
+        waitForToolsUntil() {
+          throw new Error("sync wait boom");
+        },
+      };
+      const adapter = detectRuntimeAdapter()!;
+
+      env.NODE_ENV = "development";
+      expect(() => adapter.waitForToolsUntil(Promise.resolve())).not.toThrow();
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+
+      warnSpy.mockClear();
+      env.NODE_ENV = "production";
+      expect(() => adapter.waitForToolsUntil(Promise.resolve())).not.toThrow();
+      expect(warnSpy).not.toHaveBeenCalled();
+    } finally {
+      env.NODE_ENV = originalNodeEnv;
+    }
+  });
+
+  it("emits dev-only console.warn on async rejection and stays silent in production without unhandled rejections", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const env = getNodeEnvHolder();
+    const originalNodeEnv = env.NODE_ENV;
+
+    try {
+      document.modelContext = {
+        registerTool: vi.fn(async () => undefined),
+        waitForToolsUntil() {
+          return Promise.reject(new Error("async wait boom"));
+        },
+      };
+      const adapter = detectRuntimeAdapter()!;
+
+      env.NODE_ENV = "development";
+      adapter.waitForToolsUntil(Promise.resolve());
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+
+      warnSpy.mockClear();
+      env.NODE_ENV = "production";
+      adapter.waitForToolsUntil(Promise.resolve());
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(warnSpy).not.toHaveBeenCalled();
+    } finally {
+      env.NODE_ENV = originalNodeEnv;
+    }
+  });
+});

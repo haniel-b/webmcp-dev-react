@@ -534,3 +534,605 @@ describe("useWebMCPTool — lifecycle, StrictMode, closures, handover, and stand
     expect(document.querySelector("dialog")).toBeNull();
   });
 });
+
+interface TrackedWaitEntry {
+  readonly index: number;
+  readonly promise: Promise<unknown>;
+  settled: boolean;
+  rejected: boolean;
+}
+
+function getNodeEnvHolder(): { NODE_ENV?: string } {
+  const proc = (globalThis as { process?: { env?: { NODE_ENV?: string } } })
+    .process;
+  if (!proc?.env) {
+    throw new Error("Expected process.env in Vitest runtime");
+  }
+  return proc.env;
+}
+
+function installReadinessMockModelContext(options?: {
+  onRegister?: (
+    tool: WebMCPBrowserToolDescriptor,
+    signal?: AbortSignal
+  ) => Promise<void>;
+  waitForToolsUntilImpl?: (promise: Promise<unknown>) => Promise<unknown> | void;
+  omitWaitForToolsUntil?: boolean;
+}) {
+  const registry = new Map<
+    string,
+    { tool: WebMCPBrowserToolDescriptor; signal?: AbortSignal }
+  >();
+  const signals: Array<AbortSignal | undefined> = [];
+  const events: string[] = [];
+  const tracked: TrackedWaitEntry[] = [];
+  let openCount = 0;
+
+  const registerTool = vi.fn(
+    async (
+      tool: WebMCPBrowserToolDescriptor,
+      regOptions?: { signal?: AbortSignal }
+    ) => {
+      events.push(`registerTool:${tool.name}`);
+      const signal = regOptions?.signal;
+      signals.push(signal);
+      if (options?.onRegister) {
+        await options.onRegister(tool, signal);
+      }
+      if (!signal?.aborted) {
+        registry.set(tool.name, { tool, signal });
+        signal?.addEventListener(
+          "abort",
+          () => {
+            if (registry.get(tool.name)?.signal === signal) {
+              registry.delete(tool.name);
+            }
+          },
+          { once: true }
+        );
+      }
+      return undefined;
+    }
+  );
+
+  const waitForToolsUntil = vi.fn((promise: Promise<unknown>) => {
+    const index = tracked.length;
+    const entry: TrackedWaitEntry = {
+      index,
+      promise,
+      settled: false,
+      rejected: false,
+    };
+    tracked.push(entry);
+    openCount += 1;
+    events.push(`wait:enlist:${index}:open=${openCount}`);
+
+    promise.then(
+      () => {
+        entry.settled = true;
+        openCount -= 1;
+        events.push(`wait:resolve:${index}:open=${openCount}`);
+      },
+      () => {
+        entry.settled = true;
+        entry.rejected = true;
+        openCount -= 1;
+        events.push(`wait:reject:${index}:open=${openCount}`);
+      }
+    );
+
+    if (options?.waitForToolsUntilImpl) {
+      return options.waitForToolsUntilImpl(promise);
+    }
+    return undefined;
+  });
+
+  document.modelContext = options?.omitWaitForToolsUntil
+    ? { registerTool }
+    : { registerTool, waitForToolsUntil };
+
+  return {
+    registry,
+    registerTool,
+    waitForToolsUntil,
+    signals,
+    tracked,
+    events,
+    getOpenCount: () => openCount,
+  };
+}
+
+async function flushMicrotasks(): Promise<void> {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+describe("useWebMCPTool — waitForToolsUntil automatic readiness & independent pending", () => {
+  it("signals in-flight registerTool readiness immediately and resolves on settlement", async () => {
+    let resolveRegister!: () => void;
+    const mock = installReadinessMockModelContext({
+      onRegister: () =>
+        new Promise<void>((resolve) => {
+          resolveRegister = resolve;
+        }),
+    });
+
+    function AsyncRegisterTool() {
+      const { isRegistered } = useWebMCPTool({
+        name: "async_ready_tool",
+        description: "Async registration tool",
+        execute: async () => ({ ok: true }),
+      });
+      return <span data-testid="async-reg">{String(isRegistered)}</span>;
+    }
+
+    render(<AsyncRegisterTool />);
+
+    await waitFor(() => {
+      expect(mock.registerTool).toHaveBeenCalledTimes(1);
+    });
+    expect(mock.waitForToolsUntil).toHaveBeenCalledTimes(1);
+    expect(mock.tracked[0]?.settled).toBe(false);
+    expect(screen.getByTestId("async-reg").textContent).toBe("false");
+
+    await act(async () => {
+      resolveRegister();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("async-reg").textContent).toBe("true");
+    });
+    await flushMicrotasks();
+    expect(mock.tracked[0]?.settled).toBe(true);
+    expect(mock.tracked[0]?.rejected).toBe(false);
+  });
+
+  it("resolves readiness promise cleanly when registerTool rejects or aborts on unmount", async () => {
+    // Case 1: registerTool rejects
+    const errors: ToolErrorEvent[] = [];
+    let rejectRegister!: (err: Error) => void;
+    const mockReject = installReadinessMockModelContext({
+      onRegister: () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectRegister = reject;
+        }),
+    });
+
+    function FailingTool() {
+      const { error } = useWebMCPTool({
+        name: "failing_register_tool",
+        description: "Rejects registration",
+        execute: async () => ({}),
+      });
+      return <span data-testid="fail-err">{error?.category ?? "none"}</span>;
+    }
+
+    const first = render(
+      <WebMCPProvider onToolError={(err) => { errors.push(err); }}>
+        <FailingTool />
+      </WebMCPProvider>
+    );
+
+    await waitFor(() => {
+      expect(mockReject.waitForToolsUntil).toHaveBeenCalledTimes(1);
+    });
+    expect(mockReject.tracked[0]?.settled).toBe(false);
+
+    await act(async () => {
+      rejectRegister(new Error("browser register failed"));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("fail-err").textContent).toBe("execution_error");
+    });
+    await flushMicrotasks();
+    expect(mockReject.tracked[0]?.settled).toBe(true);
+    expect(mockReject.tracked[0]?.rejected).toBe(false);
+    expect(errors).toHaveLength(1);
+    first.unmount();
+
+    // Case 2: unmount aborts in-flight registerTool
+    const mockAbort = installReadinessMockModelContext({
+      onRegister: () => new Promise<void>(() => {}),
+    });
+
+    function HangingTool() {
+      useWebMCPTool({
+        name: "hanging_register_tool",
+        description: "Never settles",
+        execute: async () => ({}),
+      });
+      return null;
+    }
+
+    const second = render(<HangingTool />);
+    await waitFor(() => {
+      expect(mockAbort.waitForToolsUntil).toHaveBeenCalledTimes(1);
+    });
+    expect(mockAbort.tracked[0]?.settled).toBe(false);
+
+    second.unmount();
+    await flushMicrotasks();
+    expect(mockAbort.tracked[0]?.settled).toBe(true);
+    expect(mockAbort.tracked[0]?.rejected).toBe(false);
+  });
+
+  it("reuses a single pending promise across steady pending: true re-renders and resolves on false", async () => {
+    const mock = installReadinessMockModelContext();
+
+    function PendingTool({
+      pending,
+      tick,
+    }: {
+      pending: boolean;
+      tick: number;
+    }) {
+      useWebMCPTool({
+        name: "pending_single_promise",
+        description: "Pending test",
+        enabled: false,
+        pending,
+        execute: async () => ({ tick }),
+      });
+      return <span data-testid="tick">{tick}</span>;
+    }
+
+    const { rerender } = render(<PendingTool pending={true} tick={1} />);
+
+    await waitFor(() => {
+      expect(mock.waitForToolsUntil).toHaveBeenCalledTimes(1);
+    });
+    expect(mock.registerTool).not.toHaveBeenCalled();
+    expect(mock.tracked[0]?.settled).toBe(false);
+
+    // Steady pending: true re-renders must NOT create additional promises
+    rerender(<PendingTool pending={true} tick={2} />);
+    rerender(<PendingTool pending={true} tick={3} />);
+    await flushMicrotasks();
+
+    expect(mock.waitForToolsUntil).toHaveBeenCalledTimes(1);
+    expect(mock.tracked[0]?.settled).toBe(false);
+
+    // Flipping pending -> false resolves immediately without registering
+    rerender(<PendingTool pending={false} tick={4} />);
+    await flushMicrotasks();
+
+    expect(mock.tracked[0]?.settled).toBe(true);
+    expect(mock.tracked[0]?.rejected).toBe(false);
+    expect(mock.registerTool).not.toHaveBeenCalled();
+  });
+
+  it("performs zero-gap handover from { pending: true, enabled: false } to { pending: false, enabled: true }", async () => {
+    let resolveRegister!: () => void;
+    const mock = installReadinessMockModelContext({
+      onRegister: () =>
+        new Promise<void>((resolve) => {
+          resolveRegister = resolve;
+        }),
+    });
+
+    function HandoverTool({
+      pending,
+      enabled,
+    }: {
+      pending: boolean;
+      enabled: boolean;
+    }) {
+      const { isRegistered } = useWebMCPTool({
+        name: "handover_tool",
+        description: "Zero-gap handover tool",
+        pending,
+        enabled,
+        execute: async () => ({ ok: true }),
+      });
+      return <span data-testid="handover-reg">{String(isRegistered)}</span>;
+    }
+
+    const { rerender } = render(
+      <HandoverTool pending={true} enabled={false} />
+    );
+
+    await waitFor(() => {
+      expect(mock.waitForToolsUntil).toHaveBeenCalledTimes(1);
+    });
+    expect(mock.registerTool).not.toHaveBeenCalled();
+    expect(mock.tracked[0]?.settled).toBe(false);
+
+    // Transition in one update: { pending: true, enabled: false } -> { pending: false, enabled: true }
+    rerender(<HandoverTool pending={false} enabled={true} />);
+    await flushMicrotasks();
+
+    // New registration promise (index 1) and registerTool MUST start before pending promise (index 0) resolves
+    expect(mock.waitForToolsUntil).toHaveBeenCalledTimes(2);
+    expect(mock.registerTool).toHaveBeenCalledTimes(1);
+    expect(mock.tracked[0]?.settled).toBe(true);
+    expect(mock.tracked[1]?.settled).toBe(false);
+
+    const enlistRegIdx = mock.events.findIndex((e) =>
+      e.startsWith("wait:enlist:1:")
+    );
+    const registerCallIdx = mock.events.findIndex(
+      (e) => e === "registerTool:handover_tool"
+    );
+    const resolvePendingIdx = mock.events.findIndex((e) =>
+      e.startsWith("wait:resolve:0:")
+    );
+
+    expect(enlistRegIdx).toBeGreaterThan(0);
+    expect(registerCallIdx).toBeGreaterThan(0);
+    expect(resolvePendingIdx).toBeGreaterThan(enlistRegIdx);
+    expect(resolvePendingIdx).toBeGreaterThan(registerCallIdx);
+    // When pending promise (0) resolved, open count was still 1 (never dropped to 0!)
+    expect(mock.events[resolvePendingIdx]).toBe("wait:resolve:0:open=1");
+
+    // Settle registration -> second readiness promise resolves cleanly
+    await act(async () => {
+      resolveRegister();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("handover-reg").textContent).toBe("true");
+    });
+    await flushMicrotasks();
+    expect(mock.tracked[1]?.settled).toBe(true);
+    expect(mock.getOpenCount()).toBe(0);
+  });
+
+  it("keeps { pending: true, enabled: true } independent so pending stays open after registerTool settles", async () => {
+    const mock = installReadinessMockModelContext();
+
+    function BothTrueTool({ pending }: { pending: boolean }) {
+      const { isRegistered } = useWebMCPTool({
+        name: "both_true_tool",
+        description: "Enabled and pending simultaneously",
+        enabled: true,
+        pending,
+        execute: async () => ({ ok: true }),
+      });
+      return <span data-testid="both-reg">{String(isRegistered)}</span>;
+    }
+
+    const { rerender } = render(<BothTrueTool pending={true} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("both-reg").textContent).toBe("true");
+    });
+    await flushMicrotasks();
+
+    // Both registration readiness (index 0) and pending readiness (index 1) were enlisted
+    expect(mock.waitForToolsUntil).toHaveBeenCalledTimes(2);
+    expect(mock.tracked[0]?.settled).toBe(true);
+    expect(mock.tracked[1]?.settled).toBe(false);
+    expect(mock.getOpenCount()).toBe(1);
+
+    rerender(<BothTrueTool pending={false} />);
+    await flushMicrotasks();
+
+    expect(mock.tracked[1]?.settled).toBe(true);
+    expect(mock.getOpenCount()).toBe(0);
+  });
+
+  it("handles rapid pending toggles (false -> true -> false -> true -> false) cleanly", async () => {
+    const mock = installReadinessMockModelContext();
+
+    function ToggleTool({ pending }: { pending: boolean }) {
+      useWebMCPTool({
+        name: "rapid_toggle_tool",
+        description: "Rapid toggle tool",
+        enabled: false,
+        pending,
+        execute: async () => ({}),
+      });
+      return null;
+    }
+
+    const { rerender } = render(<ToggleTool pending={false} />);
+    await flushMicrotasks();
+    expect(mock.waitForToolsUntil).toHaveBeenCalledTimes(0);
+
+    rerender(<ToggleTool pending={true} />);
+    await waitFor(() => {
+      expect(mock.waitForToolsUntil).toHaveBeenCalledTimes(1);
+    });
+    expect(mock.tracked[0]?.settled).toBe(false);
+
+    rerender(<ToggleTool pending={false} />);
+    await flushMicrotasks();
+    expect(mock.tracked[0]?.settled).toBe(true);
+
+    rerender(<ToggleTool pending={true} />);
+    await waitFor(() => {
+      expect(mock.waitForToolsUntil).toHaveBeenCalledTimes(2);
+    });
+    expect(mock.tracked[1]?.settled).toBe(false);
+
+    rerender(<ToggleTool pending={false} />);
+    await flushMicrotasks();
+    expect(mock.tracked[1]?.settled).toBe(true);
+    expect(mock.getOpenCount()).toBe(0);
+  });
+
+  it("resolves pending readiness promise immediately on unmount", async () => {
+    const mock = installReadinessMockModelContext();
+
+    function UnmountPendingTool() {
+      useWebMCPTool({
+        name: "unmount_pending_tool",
+        description: "Unmounts while pending",
+        enabled: false,
+        pending: true,
+        execute: async () => ({}),
+      });
+      return null;
+    }
+
+    const { unmount } = render(<UnmountPendingTool />);
+    await waitFor(() => {
+      expect(mock.waitForToolsUntil).toHaveBeenCalledTimes(1);
+    });
+    expect(mock.tracked[0]?.settled).toBe(false);
+
+    unmount();
+    await flushMicrotasks();
+    expect(mock.tracked[0]?.settled).toBe(true);
+    expect(mock.getOpenCount()).toBe(0);
+  });
+
+  it("handles React StrictMode double-mount with pending: true without leaked promises", async () => {
+    const mock = installReadinessMockModelContext();
+
+    function StrictPendingChild({ pending }: { pending: boolean }) {
+      useWebMCPTool({
+        name: "strict_pending_tool",
+        description: "StrictMode pending",
+        enabled: false,
+        pending,
+        execute: async () => ({}),
+      });
+      return null;
+    }
+
+    function StrictHost({
+      showChild,
+      pending,
+    }: {
+      showChild: boolean;
+      pending: boolean;
+    }) {
+      return (
+        <StrictMode>
+          <WebMCPProvider>
+            {showChild ? <StrictPendingChild pending={pending} /> : null}
+          </WebMCPProvider>
+        </StrictMode>
+      );
+    }
+
+    // Mount provider first so adapter is ready when StrictPendingChild mounts under StrictMode
+    const { rerender, unmount } = render(
+      <StrictHost showChild={false} pending={true} />
+    );
+    await flushMicrotasks();
+
+    rerender(<StrictHost showChild={true} pending={true} />);
+    await flushMicrotasks();
+
+    // StrictMode ran mount -> cleanup (resolving first) -> remount (fresh open promise)
+    expect(mock.waitForToolsUntil.mock.calls.length).toBeGreaterThanOrEqual(2);
+    const lastIdx = mock.tracked.length - 1;
+    for (let i = 0; i < lastIdx; i++) {
+      expect(mock.tracked[i]?.settled).toBe(true);
+    }
+    expect(mock.tracked[lastIdx]?.settled).toBe(false);
+    expect(mock.getOpenCount()).toBe(1);
+
+    // Flip pending -> false resolves the active promise
+    rerender(<StrictHost showChild={true} pending={false} />);
+    await flushMicrotasks();
+    expect(mock.tracked[lastIdx]?.settled).toBe(true);
+    expect(mock.getOpenCount()).toBe(0);
+
+    unmount();
+  });
+
+  it("isolates throwing/rejecting waitForToolsUntil faults (dev warn, prod silent, zero onToolError, zero delay)", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const env = getNodeEnvHolder();
+    const originalNodeEnv = env.NODE_ENV;
+
+    try {
+      // 1. Absent waitForToolsUntil -> silent in dev & prod
+      const absentMock = installReadinessMockModelContext({
+        omitWaitForToolsUntil: true,
+      });
+      const absentErrors: ToolErrorEvent[] = [];
+
+      function AbsentTool() {
+        const { isRegistered } = useWebMCPTool({
+          name: "absent_wait_tool",
+          description: "No waitForToolsUntil",
+          pending: true,
+          enabled: true,
+          execute: async () => ({ ok: true }),
+        });
+        return <span data-testid="absent-reg">{String(isRegistered)}</span>;
+      }
+
+      env.NODE_ENV = "development";
+      const r0 = render(
+        <WebMCPProvider onToolError={(err) => { absentErrors.push(err); }}>
+          <AbsentTool />
+        </WebMCPProvider>
+      );
+      await waitFor(() => {
+        expect(screen.getByTestId("absent-reg").textContent).toBe("true");
+      });
+      expect(absentMock.registerTool).toHaveBeenCalledTimes(1);
+      expect(warnSpy).not.toHaveBeenCalled();
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect(absentErrors).toHaveLength(0);
+      r0.unmount();
+
+      // 2. Sync throw in dev -> console.warn, zero onToolError, registration succeeds
+      const devErrors: ToolErrorEvent[] = [];
+      installReadinessMockModelContext({
+        waitForToolsUntilImpl: () => {
+          throw new Error("host waitForToolsUntil sync error");
+        },
+      });
+
+      function FaultTool({ toolName }: { toolName: string }) {
+        const { isRegistered } = useWebMCPTool({
+          name: toolName,
+          description: "Fault isolation test",
+          pending: true,
+          enabled: true,
+          execute: async () => ({ ok: true }),
+        });
+        return <span data-testid={`fault-${toolName}`}>{String(isRegistered)}</span>;
+      }
+
+      env.NODE_ENV = "development";
+      const r1 = render(
+        <WebMCPProvider onToolError={(err) => { devErrors.push(err); }}>
+          <FaultTool toolName="dev_sync_fault" />
+        </WebMCPProvider>
+      );
+      await waitFor(() => {
+        expect(screen.getByTestId("fault-dev_sync_fault").textContent).toBe("true");
+      });
+      expect(warnSpy).toHaveBeenCalled();
+      expect(devErrors).toHaveLength(0);
+      r1.unmount();
+
+      // 3. Async rejection in production -> zero console output, zero onToolError, registration succeeds
+      warnSpy.mockClear();
+      errorSpy.mockClear();
+      const prodErrors: ToolErrorEvent[] = [];
+      installReadinessMockModelContext({
+        waitForToolsUntilImpl: () =>
+          Promise.reject(new Error("host waitForToolsUntil async reject")),
+      });
+
+      env.NODE_ENV = "production";
+      const r2 = render(
+        <WebMCPProvider onToolError={(err) => { prodErrors.push(err); }}>
+          <FaultTool toolName="prod_async_fault" />
+        </WebMCPProvider>
+      );
+      await waitFor(() => {
+        expect(screen.getByTestId("fault-prod_async_fault").textContent).toBe("true");
+      });
+      await flushMicrotasks();
+      expect(warnSpy).not.toHaveBeenCalled();
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect(prodErrors).toHaveLength(0);
+      r2.unmount();
+    } finally {
+      env.NODE_ENV = originalNodeEnv;
+    }
+  });
+});

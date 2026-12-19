@@ -190,6 +190,7 @@ export interface UseWebMCPToolOptions<
   outputSchema?: ToolSchemaInput<unknown>;
   annotations?: WebMCPToolAnnotations;
   enabled?: boolean;
+  pending?: boolean;
   requireConfirm?: RequireConfirmOption;
   execute: (
     input: TInput,
@@ -267,6 +268,7 @@ export interface WebMCPModelContext {
     tool: WebMCPBrowserToolDescriptor,
     options?: WebMCPRegisterToolOptions
   ) => Promise<undefined> | Promise<void> | void;
+  waitForToolsUntil?: (promise: Promise<unknown>) => Promise<unknown> | void;
 }
 
 export interface WebMCPToolManagerNaturalLanguageProperties {
@@ -296,6 +298,7 @@ export interface WebMCPToolManager {
     tool: WebMCPToolManagerToolDescriptor,
     options?: WebMCPToolManagerRegisterOptions
   ) => Promise<undefined> | Promise<void> | void;
+  waitForToolsUntil?: (promise: Promise<unknown>) => Promise<unknown> | void;
 }
 
 declare global {
