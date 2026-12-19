@@ -1,5 +1,9 @@
 # `@webmcp-dev/react`
 
+[![npm version](https://img.shields.io/npm/v/%40webmcp-dev%2Freact)](https://www.npmjs.com/package/@webmcp-dev/react)
+[![bundle size](https://img.shields.io/badge/gzip-%3C%2012%20KiB-brightgreen)](https://www.npmjs.com/package/@webmcp-dev/react)
+[![license](https://img.shields.io/npm/l/%40webmcp-dev%2Freact)](https://github.com/haniel-b/webmcp-dev-react/blob/main/LICENSE)
+
 React 18/19 and Next.js SDK for [W3C WebMCP](https://webmachinelearning.github.io/webmcp/) browser tools. Register typed tools directly from components with your existing Zod, Standard Schema, or JSON Schema definitions, require human approval on destructive actions, and ship zero runtime dependencies (`~10.7 KiB` gzipped, no root `<Provider>`).
 
 ```bash

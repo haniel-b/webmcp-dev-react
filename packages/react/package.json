@@ -3,6 +3,30 @@
   "version": "0.2.0",
   "description": "Drop-in React, Next.js, and Zod SDK for W3C WebMCP browser tools",
   "license": "MIT",
+  "author": "Haniel <56046983+haniel-b@users.noreply.github.com>",
+  "homepage": "https://github.com/haniel-b/webmcp-dev-react#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/haniel-b/webmcp-dev-react.git",
+    "directory": "packages/react"
+  },
+  "bugs": {
+    "url": "https://github.com/haniel-b/webmcp-dev-react/issues"
+  },
+  "keywords": [
+    "webmcp",
+    "react",
+    "nextjs",
+    "mcp",
+    "ai-agents",
+    "browser-tools",
+    "zod",
+    "standard-schema",
+    "typescript"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "sideEffects": false,
   "main": "./dist/index.cjs",
@@ -30,7 +54,8 @@
     "build": "tsup",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:e2e": "node tests/e2e/chrome-webmcp.spec.mjs"
+    "test:e2e": "node tests/e2e/chrome-webmcp.spec.mjs",
+    "prepublishOnly": "pnpm run typecheck && pnpm run build && pnpm run test"
   },
   "dependencies": {},
   "peerDependencies": {

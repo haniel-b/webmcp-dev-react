@@ -1,0 +1,108 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to release (e.g. v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve target tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid semver tag: $TAG" >&2
+            exit 1
+          fi
+          echo "name=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.tag.outputs.name }}
+          fetch-depth: 0
+
+      - name: Verify tag matches package.json version
+        env:
+          TAG_VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          PKG_VERSION="$(node -p "require('./packages/react/package.json').version")"
+          if [ "$PKG_VERSION" != "$TAG_VERSION" ]; then
+            echo "Tag version ($TAG_VERSION) does not match packages/react/package.json ($PKG_VERSION)" >&2
+            exit 1
+          fi
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+
+      - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
+        run: npm install -g npm@latest && npm --version
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck, build, and test
+        run: |
+          pnpm --filter @webmcp-dev/react typecheck
+          pnpm --filter @webmcp-dev/react build
+          pnpm --filter @webmcp-dev/react test
+          pnpm --filter @webmcp-dev/vite-playground typecheck
+          pnpm --filter @webmcp-dev/vite-playground build
+
+      - name: Publish @webmcp-dev/react to npm (OIDC Trusted Publishing)
+        env:
+          PKG_VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          if npm view "@webmcp-dev/react@${PKG_VERSION}" version >/dev/null 2>&1; then
+            echo "@webmcp-dev/react@${PKG_VERSION} is already published on npm; skipping publish."
+            exit 0
+          fi
+          pnpm --filter @webmcp-dev/react pack --pack-destination "$RUNNER_TEMP"
+          TGZ="$RUNNER_TEMP/webmcp-dev-react-${PKG_VERSION}.tgz"
+          if [[ "$PKG_VERSION" == *-* ]]; then
+            npm publish "$TGZ" --access public --provenance --tag next
+          else
+            npm publish "$TGZ" --access public --provenance
+          fi
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ steps.tag.outputs.name }}
+          PKG_VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            echo "GitHub Release $TAG_NAME already exists; skipping."
+            exit 0
+          fi
+          NOTES="$(printf 'Install: `pnpm add @webmcp-dev/react@%s`\n\nnpm package: https://www.npmjs.com/package/@webmcp-dev/react/v/%s' "$PKG_VERSION" "$PKG_VERSION")"
+          RELEASE_ARGS=(--title "@webmcp-dev/react ${TAG_NAME}" --notes "$NOTES" --generate-notes)
+          if [[ "$TAG_NAME" == *-* ]]; then
+            RELEASE_ARGS+=(--prerelease)
+          else
+            RELEASE_ARGS+=(--latest)
+          fi
+          gh release create "$TAG_NAME" "${RELEASE_ARGS[@]}"
