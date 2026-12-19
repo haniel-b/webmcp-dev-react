@@ -70,6 +70,12 @@ interface QueuedEntry {
 
 const MAX_PREVIEW_CHARS = 2000;
 
+function isQueueProductionEnv(): boolean {
+  const proc = (globalThis as { process?: { env?: { NODE_ENV?: string } } })
+    .process;
+  return proc?.env?.NODE_ENV === "production";
+}
+
 export function formatConfirmInputPreview(
   input: unknown,
   maxLength: number = MAX_PREVIEW_CHARS
@@ -157,10 +163,63 @@ export class ConfirmationQueue {
   private activeSnapshot: ActiveConfirmation | null = null;
   private readonly pending: QueuedEntry[] = [];
   private readonly listeners = new Set<() => void>();
+  private readonly hosts: symbol[] = [];
   private readonly fallbackPresenter: FallbackConfirmPresenter | null;
 
   constructor(options: ConfirmationQueueOptions = {}) {
     this.fallbackPresenter = options.fallbackPresenter ?? null;
+  }
+
+  registerHost(hostId: symbol): () => void {
+    if (!this.hosts.includes(hostId)) {
+      this.hosts.push(hostId);
+    }
+
+    if (this.hosts.length > 1 && !isQueueProductionEnv()) {
+      console.warn(
+        "[@webmcp-dev/react] Multiple <WebMCPConfirmHost /> instances are mounted. Only the primary host will render confirmation prompts."
+      );
+    }
+
+    if (this.active !== null && this.activeSnapshot !== null) {
+      if (this.active.cleanupPresenter !== undefined) {
+        const teardown = this.active.cleanupPresenter;
+        this.active.cleanupPresenter = undefined;
+        try {
+          teardown();
+        } catch {
+          // Presenter teardown must not break host takeover
+        }
+      }
+      this.notify();
+    }
+
+    return () => {
+      const idx = this.hosts.indexOf(hostId);
+      if (idx === -1) {
+        return;
+      }
+      this.hosts.splice(idx, 1);
+
+      if (this.active !== null && this.activeSnapshot !== null) {
+        if (this.hosts.length === 0) {
+          if (
+            this.active.cleanupPresenter === undefined &&
+            this.fallbackPresenter !== null
+          ) {
+            this.active.cleanupPresenter = this.fallbackPresenter(
+              this.activeSnapshot
+            );
+          }
+        } else if (idx === 0) {
+          this.notify();
+        }
+      }
+    };
+  }
+
+  isPrimaryHost(hostId: symbol): boolean {
+    return this.hosts.length > 0 && this.hosts[0] === hostId;
   }
 
   readonly subscribe = (listener: () => void): (() => void) => {
@@ -378,10 +437,17 @@ export class ConfirmationQueue {
 
       this.activeSnapshot = snapshot;
 
-      if (this.listeners.size > 0) {
+      if (this.hosts.length > 0) {
         this.notify();
-      } else if (this.fallbackPresenter !== null) {
-        entry.cleanupPresenter = this.fallbackPresenter(snapshot);
+      } else {
+        if (typeof entry.render === "function" && !isQueueProductionEnv()) {
+          console.warn(
+            "[@webmcp-dev/react] requireConfirm.render was provided without a mounted <WebMCPConfirmHost />. Falling back to the built-in native <dialog>. Mount <WebMCPConfirmHost /> to render custom JSX confirmation modals."
+          );
+        }
+        if (this.fallbackPresenter !== null) {
+          entry.cleanupPresenter = this.fallbackPresenter(snapshot);
+        }
       }
       return;
     }

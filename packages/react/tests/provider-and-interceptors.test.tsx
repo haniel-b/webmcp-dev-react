@@ -15,7 +15,7 @@ import {
 import { ConfirmationQueue } from "../src/confirm/queue.js";
 import { WebMCPCoordinator } from "../src/core/coordinator.js";
 import { runExecutePipeline } from "../src/core/execute-pipeline.js";
-import { getStandaloneCoordinator } from "../src/react/context.js";
+import { getDefaultCoordinator } from "../src/react/context.js";
 import type {
   NormalizedToolDescriptor,
   RuntimeAdapter,
@@ -686,11 +686,11 @@ describe("<WebMCPProvider> & useWebMCPContext", () => {
     );
   });
 
-  it("wires imperative-dialog fallback on standalone coordinator so prompts never hang", async () => {
-    const standalone = getStandaloneCoordinator();
+  it("wires imperative-dialog fallback on default coordinator so prompts never hang", async () => {
+    const coordinator = getDefaultCoordinator();
     const controller = new AbortController();
 
-    const promise = standalone.confirmationQueue.request({
+    const promise = coordinator.confirmationQueue.request({
       toolName: "standalone_action",
       input: { ok: true },
       signal: controller.signal,
@@ -711,6 +711,89 @@ describe("<WebMCPProvider> & useWebMCPContext", () => {
 
     expect(await promise).toEqual({ approved: true });
     expect(document.querySelector("dialog")).toBeNull();
+  });
+
+  it("narrows <WebMCPProvider> strictly to allowLegacyNavigatorFallback and shares coordinator with configureWebMCP", async () => {
+    // Compile-time type assertions: removed v0.1 props must be rejected
+    const _typeCheck = () => (
+      <>
+        {/* @ts-expect-error renderConfirm was removed in v0.2 */}
+        <WebMCPProvider renderConfirm={() => null}><div /></WebMCPProvider>
+        {/* @ts-expect-error onBeforeExecute was removed in v0.2 */}
+        <WebMCPProvider onBeforeExecute={() => undefined}><div /></WebMCPProvider>
+        {/* @ts-expect-error onAfterExecute was removed in v0.2 */}
+        <WebMCPProvider onAfterExecute={() => {}}><div /></WebMCPProvider>
+        {/* @ts-expect-error onToolError was removed in v0.2 */}
+        <WebMCPProvider onToolError={() => {}}><div /></WebMCPProvider>
+        {/* @ts-expect-error onRegistrationChange was removed in v0.2 */}
+        <WebMCPProvider onRegistrationChange={() => {}}><div /></WebMCPProvider>
+      </>
+    );
+    expect(typeof _typeCheck).toBe("function");
+
+    const legacyRegistry = new Map<string, WebMCPBrowserToolDescriptor>();
+    Object.defineProperty(navigator, "modelContext", {
+      value: {
+        registerTool: vi.fn(
+          async (
+            tool: WebMCPBrowserToolDescriptor,
+            options?: { signal?: AbortSignal }
+          ) => {
+            if (!options?.signal?.aborted) {
+              legacyRegistry.set(tool.name, tool);
+              options?.signal?.addEventListener(
+                "abort",
+                () => {
+                  if (legacyRegistry.get(tool.name) === tool) {
+                    legacyRegistry.delete(tool.name);
+                  }
+                },
+                { once: true }
+              );
+            }
+          }
+        ),
+      } satisfies WebMCPModelContext,
+      configurable: true,
+      writable: true,
+    });
+
+    const afterEvents: AfterExecuteEvent[] = [];
+    const dispose = configureWebMCP({
+      onAfterExecute: (ev) => {
+        afterEvents.push(ev);
+      },
+    });
+    activeDisposers.push(dispose);
+
+    function LegacyTool() {
+      useWebMCPTool({
+        name: "legacy_tool",
+        description: "Legacy navigator tool",
+        execute: async () => ({ legacy: true }),
+      });
+      return null;
+    }
+
+    render(
+      <WebMCPProvider allowLegacyNavigatorFallback={true}>
+        <StatusProbe />
+        <LegacyTool />
+      </WebMCPProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("supported").textContent).toBe("true");
+      expect(screen.getByTestId("runtime").textContent).toBe("legacy-navigator");
+      expect(screen.getByTestId("tools").textContent).toBe("legacy_tool");
+    });
+
+    const res = await legacyRegistry
+      .get("legacy_tool")!
+      .execute({}, { signal: new AbortController().signal });
+    expect(res).toEqual({ legacy: true });
+    expect(afterEvents).toHaveLength(1);
+    expect(afterEvents[0]?.toolName).toBe("legacy_tool");
   });
 });
 

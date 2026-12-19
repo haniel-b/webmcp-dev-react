@@ -1,3 +1,4 @@
+export { WebMCPConfirmHost } from "./confirm/ConfirmHost.js";
 export { configureWebMCP } from "./core/config.js";
 export { WebMCPProvider } from "./react/WebMCPProvider.js";
 export { useWebMCPContext } from "./react/context.js";
@@ -38,6 +39,7 @@ export type {
   WebMCPBrowserToolDescriptor,
   WebMCPConfig,
   WebMCPConfigDispose,
+  WebMCPConfirmHostProps,
   WebMCPContextValue,
   WebMCPModelContext,
   WebMCPProviderProps,

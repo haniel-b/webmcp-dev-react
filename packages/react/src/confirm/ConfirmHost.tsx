@@ -1,5 +1,6 @@
-import { useSyncExternalStore, type ReactNode } from "react";
-import type { ConfirmRenderProps } from "../types.js";
+import { useEffect, useRef, useSyncExternalStore, type ReactNode } from "react";
+import { getDefaultCoordinator } from "../react/context.js";
+import type { ConfirmRenderProps, WebMCPConfirmHostProps } from "../types.js";
 import { ConfirmDialog } from "./ConfirmDialog.js";
 import type { ConfirmationQueue } from "./queue.js";
 
@@ -9,9 +10,19 @@ export interface ConfirmHostProps {
 }
 
 export function ConfirmHost({ queue, renderConfirm }: ConfirmHostProps) {
+  const hostIdRef = useRef<symbol | null>(null);
+  if (hostIdRef.current === null) {
+    hostIdRef.current = Symbol("webmcp-confirm-host");
+  }
+  const hostId = hostIdRef.current;
+
+  useEffect(() => {
+    return queue.registerHost(hostId);
+  }, [queue, hostId]);
+
   const active = useSyncExternalStore(
     queue.subscribe,
-    queue.getSnapshot,
+    () => (queue.isPrimaryHost(hostId) ? queue.getSnapshot() : null),
     queue.getServerSnapshot
   );
 
@@ -41,4 +52,13 @@ export function ConfirmHost({ queue, renderConfirm }: ConfirmHostProps) {
   }
 
   return <ConfirmDialog {...props} />;
+}
+
+export function WebMCPConfirmHost({ renderConfirm }: WebMCPConfirmHostProps) {
+  return (
+    <ConfirmHost
+      queue={getDefaultCoordinator().confirmationQueue}
+      renderConfirm={renderConfirm}
+    />
+  );
 }

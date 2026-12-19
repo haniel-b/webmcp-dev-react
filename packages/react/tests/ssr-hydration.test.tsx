@@ -3,6 +3,7 @@ import { hydrateRoot } from "react-dom/client";
 import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  WebMCPConfirmHost,
   WebMCPProvider,
   useWebMCPContext,
   useWebMCPTool,
@@ -175,6 +176,58 @@ describe("SSR and hydration safety", () => {
         container.querySelector('[data-testid="pf-tool-reg"]')?.textContent
       ).toBe("true");
     });
+
+    await act(async () => {
+      root?.unmount();
+    });
+  });
+
+  it("renders <WebMCPConfirmHost /> safely during SSR and hydrates with zero hydration warnings", async () => {
+    function ConfirmHostSSRApp() {
+      return (
+        <div>
+          <span data-testid="host-ssr-marker">ready</span>
+          <WebMCPConfirmHost
+            renderConfirm={(props) => (
+              <div data-testid="ssr-custom-confirm">{props.title}</div>
+            )}
+          />
+        </div>
+      );
+    }
+
+    const origDoc = globalThis.document;
+    const origWin = globalThis.window;
+    const origNav = globalThis.navigator;
+    let serverHtml = "";
+    try {
+      vi.stubGlobal("document", undefined);
+      vi.stubGlobal("window", undefined);
+      vi.stubGlobal("navigator", undefined);
+      serverHtml = renderToString(<ConfirmHostSSRApp />);
+    } finally {
+      vi.stubGlobal("document", origDoc);
+      vi.stubGlobal("window", origWin);
+      vi.stubGlobal("navigator", origNav);
+    }
+
+    expect(serverHtml).toContain('data-testid="host-ssr-marker">ready<');
+    expect(serverHtml).not.toContain("ssr-custom-confirm");
+
+    const container = document.createElement("div");
+    container.innerHTML = serverHtml;
+    document.body.appendChild(container);
+
+    const consoleErrorSpy = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+
+    let root: ReturnType<typeof hydrateRoot> | undefined;
+    await act(async () => {
+      root = hydrateRoot(container, <ConfirmHostSSRApp />);
+    });
+
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
 
     await act(async () => {
       root?.unmount();

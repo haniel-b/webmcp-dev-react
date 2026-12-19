@@ -178,18 +178,13 @@ export interface WebMCPConfig {
 
 export type WebMCPConfigDispose = () => void;
 
+export interface WebMCPConfirmHostProps {
+  renderConfirm?: (props: ConfirmRenderProps) => ReactNode;
+}
+
 export interface WebMCPProviderProps {
   children: ReactNode;
   allowLegacyNavigatorFallback?: boolean;
-  renderConfirm?: (props: ConfirmRenderProps) => ReactNode;
-  onBeforeExecute?: (
-    event: BeforeExecuteEvent
-  ) => BeforeExecuteDecision | Promise<BeforeExecuteDecision>;
-  onAfterExecute?: (event: AfterExecuteEvent) => void | Promise<void>;
-  onToolError?: (event: ToolErrorEvent) => void | Promise<void>;
-  onRegistrationChange?: (
-    event: RegistrationChangeEvent
-  ) => void | Promise<void>;
 }
 
 export interface UseWebMCPToolOptions<

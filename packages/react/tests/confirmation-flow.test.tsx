@@ -1,5 +1,10 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  WebMCPConfirmHost,
+  useWebMCPTool,
+  type WebMCPBrowserToolDescriptor,
+} from "../src/index.js";
 import { ConfirmHost } from "../src/confirm/ConfirmHost.js";
 import { presentImperativeConfirmDialog } from "../src/confirm/imperative-dialog.js";
 import {
@@ -12,6 +17,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  delete document.modelContext;
   for (const el of document.querySelectorAll("dialog")) {
     el.remove();
   }
@@ -425,5 +431,327 @@ describe("presentImperativeConfirmDialog — standalone DOM fallback", () => {
 
     expect(cancel).toHaveBeenCalledTimes(1);
     teardown();
+  });
+});
+
+function installMockBrowserRegistry() {
+  const registry = new Map<string, WebMCPBrowserToolDescriptor>();
+  document.modelContext = {
+    registerTool: vi.fn(
+      async (
+        tool: WebMCPBrowserToolDescriptor,
+        options?: { signal?: AbortSignal }
+      ) => {
+        if (!options?.signal?.aborted) {
+          registry.set(tool.name, tool);
+          options?.signal?.addEventListener(
+            "abort",
+            () => {
+              if (registry.get(tool.name) === tool) {
+                registry.delete(tool.name);
+              }
+            },
+            { once: true }
+          );
+        }
+      }
+    ),
+  };
+  return registry;
+}
+
+function getNodeEnvHolder(): { NODE_ENV?: string } {
+  const proc = (globalThis as { process?: { env?: { NODE_ENV?: string } } })
+    .process;
+  if (!proc?.env) {
+    throw new Error("Expected process.env in Vitest runtime");
+  }
+  return proc.env;
+}
+
+describe("<WebMCPConfirmHost /> — Provider-free custom confirmation host, precedence, and handoff", () => {
+  it("supports zero-wrapper native <dialog> confirm/decline and zero-wrapper per-tool async onConfirm", async () => {
+    const registry = installMockBrowserRegistry();
+    const onConfirmSpy = vi.fn(async () => true);
+
+    function Tools() {
+      useWebMCPTool({
+        name: "zero_wrapper_dialog",
+        description: "Uses native dialog without wrappers",
+        requireConfirm: { title: "Zero Wrapper Confirm" },
+        execute: async () => ({ ok: "dialog" }),
+      });
+      useWebMCPTool({
+        name: "zero_wrapper_callback",
+        description: "Uses async onConfirm without wrappers",
+        requireConfirm: { onConfirm: onConfirmSpy },
+        execute: async () => ({ ok: "callback" }),
+      });
+      return null;
+    }
+
+    render(<Tools />);
+    await waitFor(() => {
+      expect(registry.has("zero_wrapper_dialog")).toBe(true);
+      expect(registry.has("zero_wrapper_callback")).toBe(true);
+    });
+
+    // Zero-wrapper native <dialog> decline
+    const declinePromise = registry
+      .get("zero_wrapper_dialog")!
+      .execute({}, { signal: new AbortController().signal });
+    await waitFor(() => {
+      expect(
+        document.querySelector('dialog[data-webmcp-confirm-dialog="imperative"]')
+      ).not.toBeNull();
+    });
+    const cancelBtn = Array.from(
+      document.querySelectorAll<HTMLButtonElement>("dialog button")
+    ).find((b) => b.textContent === "Cancel");
+    act(() => {
+      cancelBtn?.click();
+    });
+    expect(await declinePromise).toEqual({
+      cancelled: true,
+      reason: "user_declined",
+    });
+
+    // Zero-wrapper per-tool async onConfirm
+    const cbRes = await registry
+      .get("zero_wrapper_callback")!
+      .execute({}, { signal: new AbortController().signal });
+    expect(onConfirmSpy).toHaveBeenCalledTimes(1);
+    expect(cbRes).toEqual({ ok: "callback" });
+  });
+
+  it("enforces full precedence with standalone <WebMCPConfirmHost /> and zero <WebMCPProvider>", async () => {
+    const registry = installMockBrowserRegistry();
+    const hostRender = vi.fn((props) => (
+      <div data-testid="host-custom-modal">
+        <span>{props.toolName}</span>
+        <button type="button" onClick={props.onConfirm}>
+          Host Confirm
+        </button>
+      </div>
+    ));
+    const perToolCallback = vi.fn(async () => true);
+
+    function PrecedenceApp() {
+      useWebMCPTool({
+        name: "prec_callback",
+        description: "Callback beats render & host",
+        requireConfirm: {
+          onConfirm: perToolCallback,
+          render: () => <div data-testid="should-not-render" />,
+        },
+        execute: async () => ({ via: "onConfirm" }),
+      });
+      useWebMCPTool({
+        name: "prec_tool_render",
+        description: "Per-tool render beats host renderConfirm",
+        requireConfirm: {
+          render: (props) => (
+            <div data-testid="tool-custom-modal">
+              <button type="button" onClick={props.onConfirm}>
+                Tool Confirm
+              </button>
+            </div>
+          ),
+        },
+        execute: async () => ({ via: "toolRender" }),
+      });
+      useWebMCPTool({
+        name: "prec_host_render",
+        description: "Host renderConfirm beats built-in dialog",
+        requireConfirm: true,
+        execute: async () => ({ via: "hostRender" }),
+      });
+      return <WebMCPConfirmHost renderConfirm={hostRender} />;
+    }
+
+    render(<PrecedenceApp />);
+    await waitFor(() => {
+      expect(registry.has("prec_host_render")).toBe(true);
+    });
+
+    // 1. Per-tool onConfirm
+    expect(
+      await registry
+        .get("prec_callback")!
+        .execute({}, { signal: new AbortController().signal })
+    ).toEqual({ via: "onConfirm" });
+    expect(perToolCallback).toHaveBeenCalledTimes(1);
+    expect(hostRender).not.toHaveBeenCalled();
+
+    // 2. Per-tool render
+    const p2 = registry
+      .get("prec_tool_render")!
+      .execute({}, { signal: new AbortController().signal });
+    await waitFor(() => {
+      expect(screen.getByTestId("tool-custom-modal")).toBeTruthy();
+    });
+    expect(hostRender).not.toHaveBeenCalled();
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Tool Confirm" }));
+    });
+    expect(await p2).toEqual({ via: "toolRender" });
+
+    // 3. <WebMCPConfirmHost renderConfirm>
+    const p3 = registry
+      .get("prec_host_render")!
+      .execute({}, { signal: new AbortController().signal });
+    await waitFor(() => {
+      expect(screen.getByTestId("host-custom-modal")).toBeTruthy();
+    });
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Host Confirm" }));
+    });
+    expect(await p3).toEqual({ via: "hostRender" });
+  });
+
+  it("falls back safely to native <dialog> with dev-only warning when requireConfirm.render has no mounted <WebMCPConfirmHost />", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const env = getNodeEnvHolder();
+    const originalEnv = env.NODE_ENV;
+    const registry = installMockBrowserRegistry();
+
+    try {
+      function UnhostedRenderTool() {
+        useWebMCPTool({
+          name: "unhosted_render_tool",
+          description: "Has custom render without host",
+          requireConfirm: {
+            title: "Unhosted Fallback",
+            render: () => <div data-testid="never-mounted" />,
+          },
+          execute: async () => ({ executed: true }),
+        });
+        return null;
+      }
+
+      env.NODE_ENV = "development";
+      render(<UnhostedRenderTool />);
+      await waitFor(() => {
+        expect(registry.has("unhosted_render_tool")).toBe(true);
+      });
+
+      const p = registry
+        .get("unhosted_render_tool")!
+        .execute({}, { signal: new AbortController().signal });
+
+      await waitFor(() => {
+        expect(
+          document.querySelector('dialog[data-webmcp-confirm-dialog="imperative"]')
+        ).not.toBeNull();
+      });
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy.mock.calls[0]?.[0]).toContain("<WebMCPConfirmHost />");
+
+      const confirmBtn = Array.from(
+        document.querySelectorAll<HTMLButtonElement>("dialog button")
+      ).find((b) => b.textContent === "Confirm");
+      act(() => {
+        confirmBtn?.click();
+      });
+      expect(await p).toEqual({ executed: true });
+    } finally {
+      env.NODE_ENV = originalEnv;
+    }
+  });
+
+  it("warns in dev when multiple <WebMCPConfirmHost /> mount, promotes secondary host on unmount, and hands off to native <dialog> when last host unmounts", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const env = getNodeEnvHolder();
+    const originalEnv = env.NODE_ENV;
+
+    try {
+      env.NODE_ENV = "development";
+      const queue = new ConfirmationQueue({
+        fallbackPresenter: presentImperativeConfirmDialog,
+      });
+
+      function DualHost({
+        showFirst,
+        showSecond,
+      }: {
+        showFirst: boolean;
+        showSecond: boolean;
+      }) {
+        return (
+          <div>
+            {showFirst ? (
+              <ConfirmHost
+                queue={queue}
+                renderConfirm={(props) => (
+                  <div data-testid="host-1">
+                    <button type="button" onClick={props.onConfirm}>
+                      Confirm 1
+                    </button>
+                  </div>
+                )}
+              />
+            ) : null}
+            {showSecond ? (
+              <ConfirmHost
+                queue={queue}
+                renderConfirm={(props) => (
+                  <div data-testid="host-2">
+                    <button type="button" onClick={props.onConfirm}>
+                      Confirm 2
+                    </button>
+                  </div>
+                )}
+              />
+            ) : null}
+          </div>
+        );
+      }
+
+      const { rerender } = render(
+        <DualHost showFirst={true} showSecond={true} />
+      );
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+
+      let promptPromise!: ReturnType<ConfirmationQueue["request"]>;
+      act(() => {
+        promptPromise = queue.request({
+          toolName: "handoff_tool",
+          input: {},
+          signal: new AbortController().signal,
+          requireConfirm: { title: "Handoff Prompt" },
+        });
+      });
+
+      // Only primary host-1 renders (zero duplicate modals)
+      expect(screen.getByTestId("host-1")).toBeTruthy();
+      expect(screen.queryByTestId("host-2")).toBeNull();
+
+      // Unmount primary host-1 mid-prompt -> secondary host-2 is promoted
+      rerender(<DualHost showFirst={false} showSecond={true} />);
+      expect(screen.queryByTestId("host-1")).toBeNull();
+      expect(screen.getByTestId("host-2")).toBeTruthy();
+
+      // Unmount last host-2 mid-prompt -> hands off seamlessly to imperative native <dialog>
+      rerender(<DualHost showFirst={false} showSecond={false} />);
+      expect(screen.queryByTestId("host-2")).toBeNull();
+      const impDialog = document.querySelector(
+        'dialog[data-webmcp-confirm-dialog="imperative"]'
+      );
+      expect(impDialog).not.toBeNull();
+
+      // Mount a fresh host while imperative <dialog> is open -> takes over without duplicates
+      rerender(<DualHost showFirst={true} showSecond={false} />);
+      expect(
+        document.querySelector('dialog[data-webmcp-confirm-dialog="imperative"]')
+      ).toBeNull();
+      expect(screen.getByTestId("host-1")).toBeTruthy();
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Confirm 1" }));
+      });
+      expect(await promptPromise).toEqual({ approved: true });
+    } finally {
+      env.NODE_ENV = originalEnv;
+    }
   });
 });

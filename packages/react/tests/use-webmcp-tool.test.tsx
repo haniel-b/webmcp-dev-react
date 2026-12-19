@@ -4,11 +4,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import {
   WebMCPProvider,
+  configureWebMCP,
   useWebMCPContext,
   useWebMCPTool,
   type JsonSchemaObject,
   type ToolErrorEvent,
   type WebMCPBrowserToolDescriptor,
+  type WebMCPConfigDispose,
 } from "../src/index.js";
 
 function installMockModelContext(options?: {
@@ -53,7 +55,12 @@ function installMockModelContext(options?: {
   return { registry, registerTool, signals };
 }
 
+const activeDisposers: WebMCPConfigDispose[] = [];
+
 afterEach(() => {
+  while (activeDisposers.length > 0) {
+    activeDisposers.pop()?.();
+  }
   cleanup();
   vi.restoreAllMocks();
   delete document.modelContext;
@@ -90,11 +97,7 @@ describe("useWebMCPTool — lifecycle, StrictMode, closures, handover, and stand
       );
     }
 
-    const { unmount } = render(
-      <WebMCPProvider>
-        <ExportTool />
-      </WebMCPProvider>
-    );
+    const { unmount } = render(<ExportTool />);
 
     await waitFor(() => {
       expect(screen.getByTestId("reg").textContent).toBe("true");
@@ -127,9 +130,7 @@ describe("useWebMCPTool — lifecycle, StrictMode, closures, handover, and stand
 
     const { unmount } = render(
       <StrictMode>
-        <WebMCPProvider>
-          <StrictTool />
-        </WebMCPProvider>
+        <StrictTool />
       </StrictMode>
     );
 
@@ -171,11 +172,7 @@ describe("useWebMCPTool — lifecycle, StrictMode, closures, handover, and stand
       return null;
     }
 
-    const { unmount } = render(
-      <WebMCPProvider>
-        <SlowTool />
-      </WebMCPProvider>
-    );
+    const { unmount } = render(<SlowTool />);
 
     await waitFor(() => {
       expect(signals.length).toBe(1);
@@ -216,11 +213,7 @@ describe("useWebMCPTool — lifecycle, StrictMode, closures, handover, and stand
       );
     }
 
-    render(
-      <WebMCPProvider>
-        <CounterTool />
-      </WebMCPProvider>
-    );
+    render(<CounterTool />);
 
     await waitFor(() => {
       expect(registry.has("read_counter")).toBe(true);
@@ -260,11 +253,7 @@ describe("useWebMCPTool — lifecycle, StrictMode, closures, handover, and stand
       return <span data-testid="dyn-reg">{String(isRegistered)}</span>;
     }
 
-    const { rerender } = render(
-      <WebMCPProvider>
-        <DynamicTool desc="Version 1" enabled={true} />
-      </WebMCPProvider>
-    );
+    const { rerender } = render(<DynamicTool desc="Version 1" enabled={true} />);
 
     await waitFor(() => {
       expect(screen.getByTestId("dyn-reg").textContent).toBe("true");
@@ -272,11 +261,7 @@ describe("useWebMCPTool — lifecycle, StrictMode, closures, handover, and stand
     expect(registerTool).toHaveBeenCalledTimes(1);
 
     // Update description -> aborts v1, registers v2
-    rerender(
-      <WebMCPProvider>
-        <DynamicTool desc="Version 2" enabled={true} />
-      </WebMCPProvider>
-    );
+    rerender(<DynamicTool desc="Version 2" enabled={true} />);
     await waitFor(() => {
       expect(registerTool).toHaveBeenCalledTimes(2);
     });
@@ -284,11 +269,7 @@ describe("useWebMCPTool — lifecycle, StrictMode, closures, handover, and stand
     expect(registry.get("dynamic_tool")?.tool.description).toBe("Version 2");
 
     // Disable -> aborts v2
-    rerender(
-      <WebMCPProvider>
-        <DynamicTool desc="Version 2" enabled={false} />
-      </WebMCPProvider>
-    );
+    rerender(<DynamicTool desc="Version 2" enabled={false} />);
     await waitFor(() => {
       expect(screen.getByTestId("dyn-reg").textContent).toBe("false");
     });
@@ -296,11 +277,7 @@ describe("useWebMCPTool — lifecycle, StrictMode, closures, handover, and stand
     expect(registry.has("dynamic_tool")).toBe(false);
 
     // Re-enable -> registers fresh v3
-    rerender(
-      <WebMCPProvider>
-        <DynamicTool desc="Version 2" enabled={true} />
-      </WebMCPProvider>
-    );
+    rerender(<DynamicTool desc="Version 2" enabled={true} />);
     await waitFor(() => {
       expect(registerTool).toHaveBeenCalledTimes(3);
     });
@@ -352,10 +329,16 @@ describe("useWebMCPTool — lifecycle, StrictMode, closures, handover, and stand
       );
     }
 
+    activeDisposers.push(
+      configureWebMCP({
+        onToolError: (err) => {
+          errors.push(err);
+        },
+      })
+    );
+
     const { rerender } = render(
-      <WebMCPProvider onToolError={(err) => { errors.push(err); }}>
-        <RouteHost route="A" showDuplicate={false} />
-      </WebMCPProvider>
+      <RouteHost route="A" showDuplicate={false} />
     );
 
     await waitFor(() => {
@@ -370,11 +353,7 @@ describe("useWebMCPTool — lifecycle, StrictMode, closures, handover, and stand
     ).toEqual({ view: "A" });
 
     // Mount simultaneous duplicate -> rejected, original A stays intact
-    rerender(
-      <WebMCPProvider onToolError={(err) => { errors.push(err); }}>
-        <RouteHost route="A" showDuplicate={true} />
-      </WebMCPProvider>
-    );
+    rerender(<RouteHost route="A" showDuplicate={true} />);
 
     await waitFor(() => {
       expect(screen.getByTestId("err-DUP").textContent).toBe(
@@ -387,19 +366,11 @@ describe("useWebMCPTool — lifecycle, StrictMode, closures, handover, and stand
     );
 
     // Unmount duplicate -> View A remains active
-    rerender(
-      <WebMCPProvider onToolError={(err) => { errors.push(err); }}>
-        <RouteHost route="A" showDuplicate={false} />
-      </WebMCPProvider>
-    );
+    rerender(<RouteHost route="A" showDuplicate={false} />);
     expect(registry.has("filter_table")).toBe(true);
 
     // Route handover A -> B
-    rerender(
-      <WebMCPProvider onToolError={(err) => { errors.push(err); }}>
-        <RouteHost route="B" showDuplicate={false} />
-      </WebMCPProvider>
-    );
+    rerender(<RouteHost route="B" showDuplicate={false} />);
 
     await waitFor(async () => {
       const res = await registry
@@ -409,9 +380,16 @@ describe("useWebMCPTool — lifecycle, StrictMode, closures, handover, and stand
     });
   });
 
-  it("reports schema_invalid on initial mount under WebMCPProvider without crashing or registering", async () => {
+  it("reports schema_invalid on initial mount without crashing or registering", async () => {
     const { registerTool } = installMockModelContext();
     const errors: ToolErrorEvent[] = [];
+    activeDisposers.push(
+      configureWebMCP({
+        onToolError: (err) => {
+          errors.push(err);
+        },
+      })
+    );
 
     const cyclic: Record<string, unknown> = { type: "object" };
     cyclic.self = cyclic;
@@ -431,11 +409,7 @@ describe("useWebMCPTool — lifecycle, StrictMode, closures, handover, and stand
       );
     }
 
-    render(
-      <WebMCPProvider onToolError={(err) => { errors.push(err); }}>
-        <InvalidSchemaTool />
-      </WebMCPProvider>
-    );
+    render(<InvalidSchemaTool />);
 
     await waitFor(() => {
       expect(screen.getByTestId("bad-err").textContent).toBe("schema_invalid");
@@ -463,11 +437,17 @@ describe("useWebMCPTool — lifecycle, StrictMode, closures, handover, and stand
       return <span data-testid="strict-bad-err">{error?.category ?? "none"}</span>;
     }
 
+    activeDisposers.push(
+      configureWebMCP({
+        onToolError: (err) => {
+          errors.push(err);
+        },
+      })
+    );
+
     render(
       <StrictMode>
-        <WebMCPProvider onToolError={(err) => { errors.push(err); }}>
-          <StrictInvalidTool />
-        </WebMCPProvider>
+        <StrictInvalidTool />
       </StrictMode>
     );
 
@@ -710,11 +690,14 @@ describe("useWebMCPTool — waitForToolsUntil automatic readiness & independent 
       return <span data-testid="fail-err">{error?.category ?? "none"}</span>;
     }
 
-    const first = render(
-      <WebMCPProvider onToolError={(err) => { errors.push(err); }}>
-        <FailingTool />
-      </WebMCPProvider>
-    );
+    const disposeReject = configureWebMCP({
+      onToolError: (err) => {
+        errors.push(err);
+      },
+    });
+    activeDisposers.push(disposeReject);
+
+    const first = render(<FailingTool />);
 
     await waitFor(() => {
       expect(mockReject.waitForToolsUntil).toHaveBeenCalledTimes(1);
@@ -1062,11 +1045,13 @@ describe("useWebMCPTool — waitForToolsUntil automatic readiness & independent 
       }
 
       env.NODE_ENV = "development";
-      const r0 = render(
-        <WebMCPProvider onToolError={(err) => { absentErrors.push(err); }}>
-          <AbsentTool />
-        </WebMCPProvider>
-      );
+      const disposeAbsent = configureWebMCP({
+        onToolError: (err) => {
+          absentErrors.push(err);
+        },
+      });
+      activeDisposers.push(disposeAbsent);
+      const r0 = render(<AbsentTool />);
       await waitFor(() => {
         expect(screen.getByTestId("absent-reg").textContent).toBe("true");
       });
@@ -1075,6 +1060,7 @@ describe("useWebMCPTool — waitForToolsUntil automatic readiness & independent 
       expect(errorSpy).not.toHaveBeenCalled();
       expect(absentErrors).toHaveLength(0);
       r0.unmount();
+      disposeAbsent();
 
       // 2. Sync throw in dev -> console.warn, zero onToolError, registration succeeds
       const devErrors: ToolErrorEvent[] = [];
@@ -1096,17 +1082,20 @@ describe("useWebMCPTool — waitForToolsUntil automatic readiness & independent 
       }
 
       env.NODE_ENV = "development";
-      const r1 = render(
-        <WebMCPProvider onToolError={(err) => { devErrors.push(err); }}>
-          <FaultTool toolName="dev_sync_fault" />
-        </WebMCPProvider>
-      );
+      const disposeDev = configureWebMCP({
+        onToolError: (err) => {
+          devErrors.push(err);
+        },
+      });
+      activeDisposers.push(disposeDev);
+      const r1 = render(<FaultTool toolName="dev_sync_fault" />);
       await waitFor(() => {
         expect(screen.getByTestId("fault-dev_sync_fault").textContent).toBe("true");
       });
       expect(warnSpy).toHaveBeenCalled();
       expect(devErrors).toHaveLength(0);
       r1.unmount();
+      disposeDev();
 
       // 3. Async rejection in production -> zero console output, zero onToolError, registration succeeds
       warnSpy.mockClear();
@@ -1118,11 +1107,13 @@ describe("useWebMCPTool — waitForToolsUntil automatic readiness & independent 
       });
 
       env.NODE_ENV = "production";
-      const r2 = render(
-        <WebMCPProvider onToolError={(err) => { prodErrors.push(err); }}>
-          <FaultTool toolName="prod_async_fault" />
-        </WebMCPProvider>
-      );
+      const disposeProd = configureWebMCP({
+        onToolError: (err) => {
+          prodErrors.push(err);
+        },
+      });
+      activeDisposers.push(disposeProd);
+      const r2 = render(<FaultTool toolName="prod_async_fault" />);
       await waitFor(() => {
         expect(screen.getByTestId("fault-prod_async_fault").textContent).toBe("true");
       });

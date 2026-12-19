@@ -1,52 +1,21 @@
 import { useEffect, useMemo, useState } from "react";
-import { ConfirmHost } from "../confirm/ConfirmHost.js";
-import { presentImperativeConfirmDialog } from "../confirm/imperative-dialog.js";
-import { WebMCPCoordinator } from "../core/coordinator.js";
 import {
   detectRuntimeAdapter,
   type RuntimeAdapter,
 } from "../runtime/adapter.js";
 import type { WebMCPProviderProps } from "../types.js";
-import { WebMCPContext, type WebMCPInternalContextValue } from "./context.js";
+import {
+  getDefaultCoordinator,
+  WebMCPContext,
+  type WebMCPInternalContextValue,
+} from "./context.js";
 
 export function WebMCPProvider({
   children,
   allowLegacyNavigatorFallback = false,
-  renderConfirm,
-  onBeforeExecute,
-  onAfterExecute,
-  onToolError,
-  onRegistrationChange,
 }: WebMCPProviderProps) {
-  const [coordinator] = useState(
-    () =>
-      new WebMCPCoordinator({
-        hooks: {
-          onBeforeExecute,
-          onAfterExecute,
-          onToolError,
-          onRegistrationChange,
-        },
-        fallbackPresenter: presentImperativeConfirmDialog,
-      })
-  );
-
+  const coordinator = getDefaultCoordinator();
   const [adapter, setAdapter] = useState<RuntimeAdapter | null>(null);
-
-  useEffect(() => {
-    coordinator.setHooks({
-      onBeforeExecute,
-      onAfterExecute,
-      onToolError,
-      onRegistrationChange,
-    });
-  }, [
-    coordinator,
-    onBeforeExecute,
-    onAfterExecute,
-    onToolError,
-    onRegistrationChange,
-  ]);
 
   useEffect(() => {
     const detected = detectRuntimeAdapter({ allowLegacyNavigatorFallback });
@@ -68,10 +37,6 @@ export function WebMCPProvider({
   return (
     <WebMCPContext.Provider value={contextValue}>
       {children}
-      <ConfirmHost
-        queue={coordinator.confirmationQueue}
-        renderConfirm={renderConfirm}
-      />
     </WebMCPContext.Provider>
   );
 }

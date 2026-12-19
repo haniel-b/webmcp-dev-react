@@ -33,8 +33,6 @@ export function getDefaultCoordinator(): WebMCPCoordinator {
   return defaultCoordinator;
 }
 
-export const getStandaloneCoordinator = getDefaultCoordinator;
-
 export const WebMCPContext = createContext<WebMCPInternalContextValue | null>(
   null
 );
