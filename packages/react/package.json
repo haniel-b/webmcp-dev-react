@@ -1,6 +1,6 @@
 {
   "name": "@webmcp-dev/react",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Drop-in React, Next.js, and Zod SDK for W3C WebMCP browser tools",
   "license": "MIT",
   "type": "module",

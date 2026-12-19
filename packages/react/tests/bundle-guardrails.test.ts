@@ -78,4 +78,13 @@ describe("@webmcp-dev/react bundle guardrails", () => {
       expect(cjsText, `CJS bundle must not use ${label}`).not.toMatch(pattern);
     }
   });
+
+  it("contains zero setInterval late-injection polling in ESM and CJS outputs", () => {
+    expect(esmText, "ESM bundle must not use setInterval").not.toMatch(
+      /\bsetInterval\b/
+    );
+    expect(cjsText, "CJS bundle must not use setInterval").not.toMatch(
+      /\bsetInterval\b/
+    );
+  });
 });
