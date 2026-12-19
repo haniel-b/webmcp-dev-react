@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import {
-  WebMCPProvider,
+  configureWebMCP,
   useWebMCPContext,
   useWebMCPTool,
   type JsonSchemaObject,
@@ -75,6 +75,7 @@ const deleteRecordSchema = z.object({
 });
 
 interface WorkspaceToolsProps {
+  pendingReadiness: boolean;
   onSearch: (query: string, limit?: number) => {
     query: string;
     matches: PlaygroundRecord[];
@@ -88,12 +89,18 @@ interface WorkspaceToolsProps {
     | { deleted: false; reason: "not_found"; id: string };
 }
 
-function WorkspaceTools({ onSearch, onCreate, onDelete }: WorkspaceToolsProps) {
+function WorkspaceTools({
+  pendingReadiness,
+  onSearch,
+  onCreate,
+  onDelete,
+}: WorkspaceToolsProps) {
   const searchTool = useWebMCPTool({
     name: "search_records",
     title: "Search Workspace Records",
     description: "Filter workspace records by title, category, or ID",
     inputSchema: searchRecordsSchema,
+    pending: pendingReadiness,
     annotations: {
       readOnlyHint: true,
       debugging: true,
@@ -131,7 +138,8 @@ function WorkspaceTools({ onSearch, onCreate, onDelete }: WorkspaceToolsProps) {
     <div className="tool-pills" data-testid="mounted-tools-status">
       <div className="tool-row">
         <span>
-          <code>search_records</code> (Zod v4, readOnlyHint)
+          <code>search_records</code> (Zod v4, readOnlyHint
+          {pendingReadiness ? ", pending: true" : ""})
         </span>
         <span
           className="badge"
@@ -171,9 +179,11 @@ interface PlaygroundShellProps {
   highlightedIds: readonly string[];
   toolsMounted: boolean;
   viewerRole: boolean;
+  pendingReadiness: boolean;
   logs: readonly LogEntry[];
   onToggleMount: () => void;
   onToggleViewerRole: () => void;
+  onTogglePendingReadiness: () => void;
   onResetData: () => void;
   onClearLogs: () => void;
   onSearch: WorkspaceToolsProps["onSearch"];
@@ -186,9 +196,11 @@ function PlaygroundShell({
   highlightedIds,
   toolsMounted,
   viewerRole,
+  pendingReadiness,
   logs,
   onToggleMount,
   onToggleViewerRole,
+  onTogglePendingReadiness,
   onResetData,
   onClearLogs,
   onSearch,
@@ -251,11 +263,14 @@ function PlaygroundShell({
     <main className="page">
       <header className="header">
         <div>
-          <h1>@webmcp-dev/react Playground</h1>
+          <h1>@webmcp-dev/react Playground (Provider-Free v0.2)</h1>
           <p>
-            Interactive React 19 + Strict Mode sandbox for Chrome 159+ WebMCP
-            tool registration, Zod/JSON Schema validation, policy hooks, and
-            native confirmation dialogs.
+            Interactive React 19 + Strict Mode sandbox with zero{" "}
+            <code>&lt;WebMCPProvider&gt;</code>: standalone{" "}
+            <code>useWebMCPContext</code>, imperative{" "}
+            <code>configureWebMCP</code> interceptors, independent{" "}
+            <code>pending</code> readiness, Zod/JSON Schema validation, and
+            zero-wrapper native <code>&lt;dialog&gt;</code> confirmations.
           </p>
         </div>
       </header>
@@ -330,13 +345,28 @@ function PlaygroundShell({
               />
               <span>
                 Simulate Viewer Role (block write tools via{" "}
-                <code>onBeforeExecute</code>)
+                <code>configureWebMCP</code> <code>onBeforeExecute</code>)
+              </span>
+            </label>
+
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                data-testid="toggle-pending-readiness"
+                checked={pendingReadiness}
+                onChange={onTogglePendingReadiness}
+              />
+              <span>
+                Hold <code>waitForToolsUntil</code> open (
+                <code>pending: {String(pendingReadiness)}</code> on{" "}
+                <code>search_records</code>)
               </span>
             </label>
           </div>
 
           {toolsMounted ? (
             <WorkspaceTools
+              pendingReadiness={pendingReadiness}
               onSearch={onSearch}
               onCreate={onCreate}
               onDelete={onDelete}
@@ -533,6 +563,7 @@ export function App() {
   const [highlightedIds, setHighlightedIds] = useState<string[]>([]);
   const [toolsMounted, setToolsMounted] = useState<boolean>(true);
   const [viewerRole, setViewerRole] = useState<boolean>(false);
+  const [pendingReadiness, setPendingReadiness] = useState<boolean>(false);
   const [logs, setLogs] = useState<LogEntry[]>([]);
 
   const recordsRef = useRef<PlaygroundRecord[]>(records);
@@ -612,9 +643,9 @@ export function App() {
     setHighlightedIds([]);
   }, []);
 
-  return (
-    <WebMCPProvider
-      onBeforeExecute={({ toolName, annotations }) => {
+  useEffect(() => {
+    return configureWebMCP({
+      onBeforeExecute: ({ toolName, annotations }) => {
         const readOnly = Boolean(annotations?.readOnlyHint);
         const blocked = viewerRoleRef.current && !readOnly;
         appendLog(
@@ -625,40 +656,44 @@ export function App() {
           return { allow: false, reason: "viewer_role_read_only" };
         }
         return { allow: true };
-      }}
-      onAfterExecute={({ toolName, outcome, durationMs }) => {
+      },
+      onAfterExecute: ({ toolName, outcome, durationMs }) => {
         appendLog(
           "onAfterExecute",
           `${toolName} -> ${outcome} (${durationMs.toFixed(1)}ms)`
         );
-      }}
-      onToolError={(event) => {
+      },
+      onToolError: (event) => {
         appendLog(
           "onToolError",
           `[${event.category}] ${event.toolName}: ${event.message}`
         );
-      }}
-      onRegistrationChange={({ action, toolName, activeTools }) => {
+      },
+      onRegistrationChange: ({ action, toolName, activeTools }) => {
         appendLog(
           "onRegistrationChange",
           `${action} ${toolName} (active=${activeTools.length})`
         );
-      }}
-    >
-      <PlaygroundShell
-        records={records}
-        highlightedIds={highlightedIds}
-        toolsMounted={toolsMounted}
-        viewerRole={viewerRole}
-        logs={logs}
-        onToggleMount={() => setToolsMounted((prev) => !prev)}
-        onToggleViewerRole={() => setViewerRole((prev) => !prev)}
-        onResetData={handleResetData}
-        onClearLogs={() => setLogs([])}
-        onSearch={handleSearch}
-        onCreate={handleCreate}
-        onDelete={handleDelete}
-      />
-    </WebMCPProvider>
+      },
+    });
+  }, [appendLog]);
+
+  return (
+    <PlaygroundShell
+      records={records}
+      highlightedIds={highlightedIds}
+      toolsMounted={toolsMounted}
+      viewerRole={viewerRole}
+      pendingReadiness={pendingReadiness}
+      logs={logs}
+      onToggleMount={() => setToolsMounted((prev) => !prev)}
+      onToggleViewerRole={() => setViewerRole((prev) => !prev)}
+      onTogglePendingReadiness={() => setPendingReadiness((prev) => !prev)}
+      onResetData={handleResetData}
+      onClearLogs={() => setLogs([])}
+      onSearch={handleSearch}
+      onCreate={handleCreate}
+      onDelete={handleDelete}
+    />
   );
 }
